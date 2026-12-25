@@ -4,10 +4,10 @@
 
 ```text
 owner|repo/
-├── main.patch
-├── dev.patch
+├── main.diff
+├── dev.diff
 └── feature/
-    └── example.patch
+    └── example.diff
 ```
 
 | 收容物（时间顺序） | PR（如有） | 收容原因 |

@@ -18,9 +18,9 @@
 #   No fallback to the upstream default branch is performed.
 #
 # Patch layout:
-#   owner|repo/main.patch
-#   owner|repo/dev.patch
-#   owner|repo/feature/example.patch
+#   owner|repo/main.diff
+#   owner|repo/dev.diff
+#   owner|repo/feature/example.diff
 #
 # Each patch is a consolidated net diff from that branch pair's merge-base
 # to the fork branch tip. It does not preserve commit history.
@@ -308,7 +308,7 @@ for branch in "${SOURCE_BRANCHES[@]}"; do
         continue
     fi
 
-    patch_file="$PATCH_ROOT/$branch.patch"
+    patch_file="$PATCH_ROOT/$branch.diff"
     mkdir -p "$(dirname "$patch_file")"
 
     # Reject changed gitlinks. A patch cannot embed the referenced
@@ -378,7 +378,7 @@ for branch in "${SOURCE_BRANCHES[@]}"; do
     fi
 
     # Preserve branch hierarchy in the archive repository.
-    relative_path="$ARCHIVE_DIR/$branch.patch"
+    relative_path="$ARCHIVE_DIR/$branch.diff"
 
     GENERATED_PATHS+=("$relative_path")
     GENERATED_BRANCHES+=("$branch")
@@ -433,7 +433,7 @@ for i in "${!GENERATED_PATHS[@]}"; do
     mkdir -p "$TARGET_DIR/$(dirname "$relative_path")"
 
     cp -- \
-        "$PATCH_ROOT/$branch.patch" \
+        "$PATCH_ROOT/$branch.diff" \
         "$TARGET_DIR/$relative_path"
 
     "$GIT_BIN" -C "$TARGET_DIR" add -- "$relative_path"
