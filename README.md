@@ -1,3 +1,5 @@
+没合进上游的diff，0BSD发布，欢迎cherry pick，代我提交都可以，随意，我只是想减少重复劳动
+
 仓库的命名规则：`owner/repo` → `owner|repo`
 
 每个上游仓库对应一个目录，目录内按 fork 分支保存独立的 downstream-only patch：
