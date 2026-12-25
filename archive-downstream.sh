@@ -1,4 +1,3 @@
-
 #!/usr/bin/env bash
 #
 # Downstream-only Patch Archiver
@@ -32,6 +31,8 @@
 #   - Submodule/gitlink changes are rejected.
 #
 # Safety:
+#   - Upstream branch names are discovered through the GitHub API.
+#   - Only the upstream default branch is fetched as a Git object.
 #   - Every non-empty patch is independently applied and tree-verified.
 #   - All patches must pass before the archive repository is modified.
 #   - Empty patches are skipped; existing patches are not overwritten by them.
@@ -161,6 +162,52 @@ list_ref_branches() {
         LC_ALL=C sort
 }
 
+# List upstream branch names through the GitHub API.
+#
+# The API is paginated explicitly so both backends have identical behavior.
+# Every response is validated before its contents are used.
+#
+# A failed request or malformed response is fatal. It must never be
+# interpreted as an empty branch list, since that could incorrectly classify
+# every fork branch as downstream-only.
+list_upstream_branches() {
+    local endpoint="repos/$UPSTREAM_REPO/branches"
+    local page=1
+    local response
+    local count
+
+    while :; do
+        response="$(
+            api_get "$endpoint?per_page=100&page=$page"
+        )" || die "Failed to list upstream branches (page $page)."
+
+        # Require an array. Every entry must contain a non-empty string name.
+        "$JQ_BIN" -e '
+            type == "array"
+            and all(.[];
+                (.name | type) == "string"
+                and (.name | length) > 0
+            )
+        ' >/dev/null <<<"$response" ||
+            die "Invalid upstream branches API response (page $page)."
+
+        count="$(
+            "$JQ_BIN" -er 'length' <<<"$response"
+        )" || die "Cannot read upstream branch count (page $page)."
+
+        # Emit validated names only.
+        "$JQ_BIN" -r '.[].name' <<<"$response" ||
+            die "Cannot extract upstream branch names (page $page)."
+
+        # A short page indicates the end of pagination.
+        if (( count < 100 )); then
+            break
+        fi
+
+        ((page += 1))
+    done
+}
+
 # ============================================================================
 # Preflight
 # ============================================================================
@@ -249,15 +296,38 @@ mkdir -p "$PATCH_ROOT" "$VERIFY_ROOT"
 
 "$GIT_BIN" init --bare "$SOURCE_GIT" >/dev/null
 
-info "Fetching all source and upstream branches..."
+# ============================================================================
+# Fetch source and discover upstream branches
+# ============================================================================
+
+info "Fetching all source fork branches..."
 
 "$GIT_BIN" --git-dir="$SOURCE_GIT" fetch --no-tags "$SOURCE_URL" \
     '+refs/heads/*:refs/source/*' ||
     die "Failed to fetch source fork branches."
 
+UPSTREAM_BRANCHES_FILE="$WORK_DIR/upstream-branches.txt"
+
+info "Listing upstream branch names through the GitHub API..."
+
+list_upstream_branches |
+    LC_ALL=C sort -u >"$UPSTREAM_BRANCHES_FILE" ||
+    die "Failed to list upstream branches."
+
+[[ -s "$UPSTREAM_BRANCHES_FILE" ]] ||
+    die "Upstream branch list is empty; refusing to guess branch existence."
+
+# The default branch must be present in the API result before attempting
+# to fetch it. This also detects incomplete or inconsistent API responses.
+if ! grep -Fxq -- "$UPSTREAM_DEFAULT_BRANCH" "$UPSTREAM_BRANCHES_FILE"; then
+    die "Upstream default branch '$UPSTREAM_DEFAULT_BRANCH' is absent from the API branch list."
+fi
+
+info "Fetching only upstream default branch '$UPSTREAM_DEFAULT_BRANCH'..."
+
 "$GIT_BIN" --git-dir="$SOURCE_GIT" fetch --no-tags "$UPSTREAM_URL" \
-    '+refs/heads/*:refs/upstream/*' ||
-    die "Failed to fetch upstream branches."
+    "+refs/heads/$UPSTREAM_DEFAULT_BRANCH:refs/upstream/$UPSTREAM_DEFAULT_BRANCH" ||
+    die "Failed to fetch upstream default branch '$UPSTREAM_DEFAULT_BRANCH'."
 
 SOURCE_BRANCHES=()
 
@@ -269,6 +339,7 @@ done < <(list_ref_branches "$SOURCE_GIT" refs/source)
     die "Source fork has no fetched branches."
 
 info "Found ${#SOURCE_BRANCHES[@]} source branches."
+info "Found $(wc -l <"$UPSTREAM_BRANCHES_FILE" | tr -d '[:space:]') upstream branches."
 
 # ============================================================================
 # Select branches to archive
@@ -284,8 +355,7 @@ info "Found ${#SOURCE_BRANCHES[@]} source branches."
 ORPHAN_BRANCHES=()
 
 for branch in "${SOURCE_BRANCHES[@]}"; do
-    if ! "$GIT_BIN" --git-dir="$SOURCE_GIT" \
-        show-ref --verify --quiet "refs/upstream/$branch"; then
+    if ! grep -Fxq -- "$branch" "$UPSTREAM_BRANCHES_FILE"; then
         ORPHAN_BRANCHES+=("$branch")
     fi
 done
