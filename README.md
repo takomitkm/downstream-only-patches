@@ -12,4 +12,4 @@ owner|repo/
 
 | 收容物（时间顺序） | PR（如有） | 收容原因 |
 | --- | --- | --- |
-| `clash-verge-rev\|clash-verge-rev/main.diff` | [#8827](https://github.com/clash-verge-rev/clash-verge-rev/pull/8827) | 上游 PR 已关闭未合并，保留下游实现 |
+| `clash-verge-rev\|clash-verge-rev/main.diff` | [#8827](https://github.com/clash-verge-rev/clash-verge-rev/pull/8827) | 我怕喝茶，不想留名 |
