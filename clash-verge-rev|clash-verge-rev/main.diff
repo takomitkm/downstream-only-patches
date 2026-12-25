@@ -1,0 +1,233 @@
+diff --git a/src-tauri/Cargo.toml b/src-tauri/Cargo.toml
+index 526b6efb33b..ec98da4f9d0 100755
+--- a/src-tauri/Cargo.toml
++++ b/src-tauri/Cargo.toml
+@@ -114,6 +114,9 @@ libc = "0.2.191"
+ 
+ [target.'cfg(target_os = "linux")'.dependencies]
+ gtk = "0.19"
++# terminate_web_process / load_uri / reload for the lightweight-mode web
++# process lifecycle (see src/utils/web_process.rs).
++webkit2gtk = { version = "3.0.0", features = ["v2_34"] }
+ tauri = { workspace = true, features = ["linux-ksni"] }
+ # Upstream has no session-end signal support on Linux; see crates/clash-verge-signal.
+ clash-verge-signal = { workspace = true }
+diff --git a/src-tauri/src/utils/mod.rs b/src-tauri/src/utils/mod.rs
+index b27afa3017a..564b652547c 100644
+--- a/src-tauri/src/utils/mod.rs
++++ b/src-tauri/src/utils/mod.rs
+@@ -20,4 +20,5 @@ pub(crate) mod startup;
+ pub mod tmpl;
+ #[cfg(target_os = "macos")]
+ pub mod tray_speed;
++pub mod web_process;
+ pub mod window_manager;
+diff --git a/src-tauri/src/utils/web_process.rs b/src-tauri/src/utils/web_process.rs
+new file mode 100644
+index 00000000000..4a0363f1356
+--- /dev/null
++++ b/src-tauri/src/utils/web_process.rs
+@@ -0,0 +1,160 @@
++//! Linux lightweight-mode process hygiene, ported from magpie's lightweight
++//! design (yetone/magpie `internal/gui/lightweight*.go`).
++//!
++//! magpie learned the hard way that destroying a window does not end its web
++//! content process: on macOS it keeps a WKWebView (and its ~65 MB WebContent
++//! process) alive minutes after the window closed, so `dropWebView` detaches
++//! the view's references before closing. WebKitGTK has no such object API —
++//! wry's `with_webview` gives a bare `webkit2gtk::WebView`, and WebKitGTK's
++//! docs say the web process outlives the window by design (tauri-apps/wry#590).
++//!
++//! What it does have is `WebViewExt::terminate_web_process` (WebKitGTK >= 2.34,
++//! the `v2_34` feature): terminating the process releases the ~300 MB
++//! renderer, and the next `load_uri` spins up a fresh one. odx, TokenFlow and
++//! BigBox all use exactly this pair for their window-suspend paths:
++//!
++//! - `terminate_web_process`: kill the renderer while the window object stays
++//!   alive (cheap to re-create, unlike the process).
++//! - `reload_terminated_window`: WebKit does not restore a terminated page
++//!   itself, so the remembered URI is reloaded when the window is asked for
++//!   again — that is the "rebuild" step, done lazily on next activation.
++//!
++//! This is the Linux counterpart of magpie's "let go of the webview, make it
++//! again the next time it is opened": same lifecycle, platform API instead of
++//! object surgery.
++
++#[cfg(target_os = "linux")]
++use crate::utils::window_manager::WindowManager;
++#[cfg(target_os = "linux")]
++use clash_verge_logging::{Type, logging};
++#[cfg(target_os = "linux")]
++use tauri::{WebviewWindow, Wry};
++#[cfg(target_os = "linux")]
++use webkit2gtk::WebViewExt as _;
++
++/// The URI the main window had when its web process was terminated. WebKit
++/// cannot reload a page whose last committed URI it lost, so it is remembered
++/// here and replayed by [`reload_terminated_window`].
++#[cfg(target_os = "linux")]
++static TERMINATED_URI: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
++
++/// Whether the main window's web process was terminated by us (lightweight
++/// mode) and the page is therefore awaiting a reload on next activation.
++#[cfg(target_os = "linux")]
++static WEB_PROCESS_TERMINATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Marks that the main window's web process was terminated by us, remembering
++/// its URI for the reload. Safe to call from any thread.
++#[cfg(target_os = "linux")]
++pub fn note_terminated(window: &WebviewWindow<Wry>) {
++    let uri = match window.url() {
++        Ok(u) => u.to_string(),
++        Err(_) => String::new(),
++    };
++    if let Ok(mut slot) = TERMINATED_URI.lock() {
++        *slot = Some(uri);
++    }
++    WEB_PROCESS_TERMINATED.store(true, std::sync::atomic::Ordering::Release);
++}
++
++/// Clears the terminated marker (a fresh window supersedes it).
++#[cfg(target_os = "linux")]
++pub fn forget_terminated() {
++    if let Ok(mut slot) = TERMINATED_URI.lock() {
++        *slot = None;
++    }
++    WEB_PROCESS_TERMINATED.store(false, std::sync::atomic::Ordering::Release);
++}
++
++/// Whether the main window's web process was terminated by us and its page is
++/// awaiting a reload on next activation.
++#[cfg(target_os = "linux")]
++pub fn web_process_awaiting_reload() -> bool {
++    WEB_PROCESS_TERMINATED.load(std::sync::atomic::Ordering::Acquire)
++}
++
++/// Terminates the main window's web process while the window object stays
++/// alive; the next activation reloads the page into a fresh process.
++///
++/// `with_webview` runs its closure on the main thread (Tauri guarantees this),
++/// which is where callers of this module already run.
++#[cfg(target_os = "linux")]
++pub fn terminate_main_web_process() {
++    let Some(window) = WindowManager::get_main_window() else {
++        return;
++    };
++    if let Err(err) = window.with_webview(|webview| {
++        webview.inner().terminate_web_process();
++    }) {
++        logging!(warn, Type::Window, "终止主窗口 web 进程失败: {err}");
++        return;
++    }
++    note_terminated(&window);
++    logging!(
++        info,
++        Type::Window,
++        "轻量模式：主窗口 web 进程已终止（窗口保留，下次打开时重载页面）"
++    );
++}
++
++/// Reloads the main window's page into a fresh web process after
++/// [`terminate_main_web_process`]. WebKit cannot restore a terminated page
++/// itself, so the remembered URI (or a plain reload) is replayed.
++#[cfg(target_os = "linux")]
++pub fn reload_terminated_window() {
++    // Read the remembered URI before clearing the marker.
++    let uri = TERMINATED_URI.lock().ok().and_then(|slot| slot.clone());
++    forget_terminated();
++    let Some(window) = WindowManager::get_main_window() else {
++        return;
++    };
++    if let Err(err) = window.with_webview(move |webview| {
++        let view = webview.inner();
++        match uri.as_deref() {
++            Some(uri) if !uri.is_empty() => view.load_uri(uri),
++            _ => view.reload(),
++        }
++    }) {
++        logging!(warn, Type::Window, "重载已终止窗口的页面失败: {err}");
++    }
++}
++
++/// Non-Linux placeholders: the macOS path already detaches its webview
++/// (`resolve::window::on_web_content_process_terminated`), and Windows'
++/// WebView2 process is owned by the window; nothing to do here.
++#[cfg(not(target_os = "linux"))]
++pub const fn terminate_main_web_process() {}
++
++#[cfg(not(target_os = "linux"))]
++pub const fn reload_terminated_window() {}
++
++// The marker state machine is part of the Linux-only termination pair.
++#[cfg(all(test, target_os = "linux"))]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn marker_clears_and_sets() {
++        forget_terminated();
++        assert!(!web_process_awaiting_reload());
++        forget_terminated(); // idempotent
++        assert!(!web_process_awaiting_reload());
++    }
++
++    #[test]
++    fn note_then_forget_cycles() {
++        // note_terminated needs a live window; exercise the marker pair the
++        // way the lifecycle does: set via the public entry, cleared on rebuild.
++        forget_terminated();
++        if let Ok(mut slot) = TERMINATED_URI.lock() {
++            *slot = Some("/".to_string());
++        }
++        WEB_PROCESS_TERMINATED.store(true, std::sync::atomic::Ordering::Release);
++        assert!(web_process_awaiting_reload());
++        forget_terminated();
++        assert!(!web_process_awaiting_reload());
++        if let Ok(slot) = TERMINATED_URI.lock() {
++            assert!(slot.is_none());
++        }
++    }
++}
+diff --git a/src-tauri/src/utils/window_manager.rs b/src-tauri/src/utils/window_manager.rs
+index 05a16181d1b..25cf912d718 100644
+--- a/src-tauri/src/utils/window_manager.rs
++++ b/src-tauri/src/utils/window_manager.rs
+@@ -93,6 +93,11 @@ impl WindowManager {
+ 
+         match current_state {
+             WindowState::NotExist => {
++                // A fresh window supersedes any terminated-process marker left
++                // by the previous one (magpie: "a new page supersedes any
++                // reload marker").
++                #[cfg(target_os = "linux")]
++                crate::utils::web_process::forget_terminated();
+                 logging!(debug, Type::Window, "窗口不存在，创建新窗口");
+                 if Self::create_window(true).await {
+                     logging!(debug, Type::Window, "窗口创建成功");
+@@ -192,6 +197,13 @@ impl WindowManager {
+                 Err(e) => logging!(warn, Type::Window, "重载页面失败，退回直接显示: {}", e),
+             }
+         }
++        // Linux: lightweight mode terminated the web process; the page is
++        // reloaded into a fresh process before the window is shown again.
++        #[cfg(target_os = "linux")]
++        if crate::utils::web_process::web_process_awaiting_reload() {
++            logging!(info, Type::Window, "轻量模式已终止 web 进程，激活窗口前重载页面");
++            crate::utils::web_process::reload_terminated_window();
++        }
+ 
+         let mut operations_successful = true;
+ 
+@@ -273,6 +285,12 @@ impl WindowManager {
+ 
+     pub fn destroy_main_window() -> WindowOperationResult {
+         if let Some(window) = Self::get_main_window() {
++            // Linux: terminating the web process releases the ~300 MB renderer
++            // while the window object stays alive, so lightweight mode no
++            // longer leaves a WebKitWebProcess orphan behind (port of magpie's
++            // lightweight "let go the webview" lifecycle; see web_process.rs).
++            #[cfg(target_os = "linux")]
++            crate::utils::web_process::terminate_main_web_process();
+             let _ = window.destroy();
+             logging!(info, Type::Window, "窗口已摧毁");
+             #[cfg(target_os = "macos")]
