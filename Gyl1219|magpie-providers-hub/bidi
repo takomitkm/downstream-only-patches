@@ -1,0 +1,2206 @@
+diff --git a/package.json b/package.json
+index 9715cb2..d76292e 100644
+--- a/package.json
++++ b/package.json
+@@ -18,6 +18,7 @@
+     "LICENSE",
+     "src/accio.mjs",
+     "src/aggregate.mjs",
++    "src/browser-registry.mjs",
+     "src/icons.mjs",
+     "src/astudio.mjs",
+     "src/autoclaw.mjs",
+@@ -25,6 +26,8 @@
+     "src/lobsterai-import.mjs",
+     "src/login-security.mjs",
+     "src/magicrew-browser.mjs",
++    "src/magicrew-bidi.mjs",
++    "src/magicrew-chrome-bidi.mjs",
+     "src/magicrew.mjs",
+     "src/shared.mjs",
+     "tests/autoclaw.test.mjs",
+@@ -33,6 +36,7 @@
+     "tests/astudio-catalog.test.mjs",
+     "tests/astudio-page.test.mjs",
+     "tests/astudio-renew.test.mjs",
++    "tests/browser-registry.test.mjs",
+     "tests/checkin.test.mjs",
+     "tests/expiry-bands-required.test.mjs",
+     "tests/lobsterai.test.mjs",
+@@ -42,6 +46,7 @@
+     "tests/magicrew.test.mjs",
+     "tests/no-host-writes.test.mjs",
+     "tests/page.test.mjs",
++    "tests/proc-cleanup.test.mjs",
+     "tests/pool.test.mjs",
+     "tests/snapshot-isolation.test.mjs",
+     "tests/split.test.mjs",
+@@ -51,6 +56,7 @@
+     "tests/loomy.test.mjs",
+     "tests/monkeycode.test.mjs",
+     "src/monkeycode-bridge.mjs",
++    "src/proc-cleanup.mjs",
+     "src/monkeycode.mjs",
+     "src/qwenwork-intl.mjs",
+     "src/qwenwork-intl-cosy.mjs",
+@@ -73,7 +79,11 @@
+     "src/coze/usage.mjs",
+     "tests/coze.test.mjs",
+     "LICENSES/magpie-coze-home-MIT.txt",
+-    "LICENSES/opencode-qiniu-auth-MIT.txt"
++    "LICENSES/opencode-qiniu-auth-MIT.txt",
++    "src/firefox-profile-creds.mjs",
++    "tests/firefox-profile-creds.test.mjs",
++    "src/chromium-profile-creds.mjs",
++    "tests/chromium-profile-creds.test.mjs"
+   ],
+   "keywords": [
+     "magpie",
+@@ -119,4 +129,4 @@
+     "test": "node --test --import ./tests/setup.mjs tests/*.test.mjs",
+     "prepack": "node tools/prepack-snapshot.mjs"
+   }
+-}
++}
+\ No newline at end of file
+diff --git a/src/browser-registry.mjs b/src/browser-registry.mjs
+new file mode 100644
+index 0000000..5a909a4
+--- /dev/null
++++ b/src/browser-registry.mjs
+@@ -0,0 +1,133 @@
++// 登录用浏览器的登记表：候选检测 + 路径解析 + 协议分派。
++//
++// ═══ 背景（2026-12-04）═══
++// 原来 magicrew-browser.mjs 的 findBrowser() 按顺序取**第一个存在的** Chromium，
++// 没有选择界面 —— 用户装了 Edge 就永远开 Edge（Firefox 装了就装好，无入口）。
++//
++// ═══ 两层分栏（用户 2026-12-04 定）═══
++// 载体页按协议分两栏：
++//   · CDP 栏：Chrome / Brave / Edge / Chromium —— 每个浏览器一个按钮
++//   · BiDi 栏：Firefox（原生 WebDriver BiDi）/ Chrome-bidi（CDP→BiDi 适配）
++// **所有候选都列出来**，本机没装的置灰（installed:false），装了亮起。
++//
++// ═══ FireFox 的特殊性 ═══
++// Firefox 161 起 CDP 已删除 → 走 WebDriver BiDi 的专用通路（magicrew-bidi.mjs）。
++// Chrome/Edge/Brave/Chromium 走 CDP 通路（magicrew-browser.mjs）。
++// Chrome-bidi 是给 Chrome 套一个 CDP→BiDi 的适配层（参考 chromium-bidi 的思路，
++// 只实现本插件用到的 4 个命令），用于验证/对照 BiDi 通路。
++
++import { existsSync } from 'node:fs'
++
++/** 本机是否装了某个候选。 */
++function installed(path) {
++  try { return Boolean(path) && existsSync(path) } catch { return false }
++}
++
++/** Windows 上从环境变量拼常见安装位。 */
++function winPaths(rel, env) {
++  const pf = env.ProgramFiles || ''
++  const pf86 = env['ProgramFiles(x86)'] || ''
++  const local = env.LOCALAPPDATA || ''
++  const join = (base) => base ? base.replace(/[\\/]+$/, '') + '\\' + rel : ''
++  return [join(local), join(pf), join(pf86)].filter(Boolean)
++}
++
++/**
++ * 全部登录浏览器候选（含未安装的），按协议分栏。
++ * @returns {Array<{id:string,label:string,kind:'chromium'|'bidi',path:string,installed:boolean,adapter?:string,note?:string}>}
++ */
++export function listBrowserOptions({ env = process.env } = {}) {
++  const plat = process.platform
++  let list
++  if (plat === 'win32') {
++    const chrome = winPaths('Google\\Chrome\\Application\\chrome.exe', env)
++    const brave = winPaths('BraveSoftware\\Brave-Browser\\Application\\brave.exe', env)
++    const edge = winPaths('Microsoft\\Edge\\Application\\msedge.exe', env)
++    // ⚠ Firefox 装在 `C:\Program Files\Mozilla Firefox\`（带空格的独立目录），不是 `Mozilla\Firefox\`
++    const ff = winPaths('Mozilla Firefox\\firefox.exe', env)
++    list = [
++      { id: 'chrome', label: 'Chrome', kind: 'chromium', candidates: chrome },
++      { id: 'brave', label: 'Brave', kind: 'chromium', candidates: brave },
++      { id: 'edge', label: 'Edge', kind: 'chromium', candidates: edge },
++      { id: 'chromium', label: 'Chromium', kind: 'chromium', candidates: [] },
++      { id: 'firefox', label: 'Firefox', kind: 'bidi', candidates: ff },
++      { id: 'chrome-bidi', label: 'Chrome-bidi', kind: 'bidi', adapter: 'cdp-bidi', candidates: chrome, note: 'Chrome 内核 · CDP→BiDi 适配' },
++    ]
++  } else if (plat === 'darwin') {
++    list = [
++      { id: 'chrome', label: 'Chrome', kind: 'chromium', candidates: ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'] },
++      { id: 'brave', label: 'Brave', kind: 'chromium', candidates: ['/Applications/Brave Browser.app/Contents/MacOS/Brave Browser'] },
++      { id: 'edge', label: 'Edge', kind: 'chromium', candidates: ['/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'] },
++      { id: 'chromium', label: 'Chromium', kind: 'chromium', candidates: ['/Applications/Chromium.app/Contents/MacOS/Chromium'] },
++      { id: 'firefox', label: 'Firefox', kind: 'bidi', candidates: ['/Applications/Firefox.app/Contents/MacOS/firefox'] },
++      { id: 'chrome-bidi', label: 'Chrome-bidi', kind: 'bidi', adapter: 'cdp-bidi', candidates: ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'], note: 'Chrome 内核 · CDP→BiDi 适配' },
++    ]
++  } else {
++    list = [
++      { id: 'chrome', label: 'Chrome', kind: 'chromium', candidates: ['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable'] },
++      { id: 'brave', label: 'Brave', kind: 'chromium', candidates: ['/usr/bin/brave-browser'] },
++      { id: 'edge', label: 'Edge', kind: 'chromium', candidates: ['/usr/bin/microsoft-edge'] },
++      { id: 'chromium', label: 'Chromium', kind: 'chromium', candidates: ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/snap/bin/chromium'] },
++      { id: 'firefox', label: 'Firefox', kind: 'bidi', candidates: ['/usr/bin/firefox', '/usr/lib/firefox/firefox', '/snap/bin/firefox'] },
++      { id: 'chrome-bidi', label: 'Chrome-bidi', kind: 'bidi', adapter: 'cdp-bidi', candidates: ['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable'], note: 'Chrome 内核 · CDP→BiDi 适配' },
++    ]
++  }
++
++  // 每个候选：找第一个存在的安装位；全都不存在 → 保留条目（installed:false）
++  for (const item of list) {
++    const hit = item.candidates.find((p) => installed(p)) || ''
++    // ⚠ 未安装时 path 必须是空串：调用方（baizhi 等）会拿它直接 spawn，
++    //   填一个不存在的候选路径会 ENOENT。UI 仍靠 id/label 显示整行并置灰。
++    item.path = hit
++    item.installed = Boolean(hit)
++  }
++  return list
++}
++
++/** 载体页按钮：全量列表（包含未安装的，由页面置灰）。 */
++export function browserSelectOptions() {
++  return listBrowserOptions()
++}
++
++/** 按可执行文件名猜协议系（Firefox → bidi，其余视为 chromium）。 */
++export function kindFromName(name) {
++  return /firefox|waterfox/i.test(String(name)) ? 'bidi' : 'chromium'
++}
++
++/**
++ * 解析一个浏览器（显式 id/路径/选项对象优先，否则取第一个已安装的候选）。
++ * @param {string|object} [exePath]
++ * @param {string} [mode]  'cdp' | 'bidi' | 'auto'（默认）
++ * @returns {{path:string,label:string,kind:'chromium'|'bidi',adapter?:string}|null}
++ */
++export function resolveBrowser(exePath, mode = 'auto') {
++  const all = browserSelectOptions()
++
++  if (exePath && typeof exePath === 'object') {
++    const hit = all.find((b) => b.id === exePath.id)
++    if (hit) return { path: hit.path, label: hit.label, kind: hit.kind, adapter: hit.adapter }
++    return null
++  }
++
++  const raw = String(exePath ?? '').trim()
++  if (raw) {
++    const byId = all.find((b) => b.id === raw)
++    if (byId) {
++      if (!byId.installed) return null
++      return { path: byId.path, label: byId.label, kind: byId.kind, adapter: byId.adapter }
++    }
++    if (installed(raw)) {
++      const kind = mode === 'bidi' ? 'bidi' : mode === 'cdp' ? 'chromium' : kindFromName(raw)
++      return { path: raw, label: raw.split(/[\\/]/).pop() || raw, kind }
++    }
++    return null // 显式指定的路径不存在 → 直接报，不静默回退
++  }
++
++  const pool = mode === 'bidi'
++    ? all.filter((b) => b.kind === 'bidi')
++    : mode === 'cdp'
++      ? all.filter((b) => b.kind === 'chromium')
++      : all
++  const hit = pool.find((b) => b.installed)
++  return hit ? { path: hit.path, label: hit.label, kind: hit.kind, adapter: hit.adapter } : null
++}
+diff --git a/src/chromium-profile-creds.mjs b/src/chromium-profile-creds.mjs
+new file mode 100644
+index 0000000..bdb1958
+--- /dev/null
++++ b/src/chromium-profile-creds.mjs
+@@ -0,0 +1,234 @@
++// 从用户日常 Chromium 系浏览器（Edge/Chrome/Brave/Chromium）的 profile 读登录态。
++//
++// ═══ 与 Firefox 的差别 ═══════════════════════════════════════════
++// Chromium 的 localStorage 存在 LevelDB（`Local Storage/leveldb/`）：
++//   · `.log`  WAL（未压缩，最近写入都在这里 —— handoff 刚登录正好落这里）
++//   · `.ldb`  SSTable（可能 snappy 压缩；旧数据被压实后在这里）
++// key 形如 `_https://www.magicrew.ai\x00\x01MAGIC:user:authorization`
++// value 首字节是编码标记：0 = UTF-16LE，1 = Latin-1，其后是内容。
++//
++// 这里实现：WAL 记录解析（完整）+ `.ldb`/其它文件的**裸字节兜底扫描**
++// （对未压缩块有效；压缩块读不到就算了，下一轮/下次登录还会在 WAL 里）。
++// 只读：先把文件复制到临时目录再读，绝不写、不锁用户浏览器。
++//
++// ⚠ 目前 best-effort：最近一次登录一定能读到（WAL），陈年旧数据可能读不到。
++
++import { existsSync, readdirSync, readFileSync, copyFileSync, mkdtempSync, rmSync, statSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++
++const HOSTS = {
++  edge: ['Microsoft', 'Edge'],
++  chrome: ['Google', 'Chrome'],
++  brave: ['BraveSoftware', 'Brave-Browser'],
++  chromium: ['Chromium'],
++}
++
++function localAppData() {
++  const home = process.env.USERPROFILE
++    || (process.env.HOMEDRIVE && process.env.HOMEPATH ? process.env.HOMEDRIVE + process.env.HOMEPATH : '')
++    || process.env.HOME || ''
++  return process.env.LOCALAPPDATA || (home ? join(home, 'AppData', 'Local') : '')
++}
++
++/** 本机所有 Chromium 系浏览器的 Local Storage leveldb 目录。 */
++export function listChromiumLevelDbDirs() {
++  const root = localAppData()
++  const out = []
++  for (const parts of Object.values(HOSTS)) {
++    const userData = join(root, ...parts, 'User Data')
++    if (!existsSync(userData)) continue
++    let profiles = []
++    try { profiles = readdirSync(userData).filter((n) => n === 'Default' || /^Profile \d+$/.test(n)) } catch { continue }
++    for (const p of profiles) {
++      const d = join(userData, p, 'Local Storage', 'leveldb')
++      try { if (statSync(d).isDirectory()) out.push(d) } catch { /* ignore */ }
++    }
++  }
++  return out
++}
++
++// ── LevelDB WAL（.log）解析 ─────────────────────────────────────
++const BLOCK = 32768
++
++function readVarint(b, st) {
++  let res = 0, shift = 0, p = st.p
++  for (;;) {
++    if (p >= b.length) throw new Error('varint eof')
++    const c = b[p++]
++    res |= (c & 0x7f) << shift
++    if (!(c & 0x80)) break
++    shift += 7
++    if (shift > 35) throw new Error('varint too long')
++  }
++  st.p = p
++  return res >>> 0
++}
++
++/** 把 .log 拆成逻辑记录（跨 block 拼接）。 */
++function logRecords(buf) {
++  const out = []
++  let pending = null
++  for (let off = 0; off + 7 <= buf.length;) {
++    const inBlock = off % BLOCK
++    if (BLOCK - inBlock < 7) { off += BLOCK - inBlock; continue }
++    const len = buf.readUInt16LE(off + 4)
++    const type = buf[off + 6]
++    const data = buf.subarray(off + 7, off + 7 + len)
++    if (type === 1) out.push(Buffer.from(data))
++    else if (type === 2) pending = Buffer.from(data)
++    else if (type === 3) { if (pending) pending = Buffer.concat([pending, data]) }
++    else if (type === 4) { if (pending) { out.push(Buffer.concat([pending, data])); pending = null } }
++    off += 7 + len
++  }
++  return out
++}
++
++/** WriteBatch → [[key, value], ...] */
++function batchEntries(b) {
++  const entries = []
++  if (b.length < 12) return entries
++  const count = b.readUInt32LE(8)
++  const st = { p: 12 }
++  for (let i = 0; i < count; i++) {
++    if (st.p >= b.length) break
++    const t = b[st.p++]
++    let klen
++    try { klen = readVarint(b, st) } catch { break }
++    const key = b.subarray(st.p, st.p + klen); st.p += klen
++    if (t === 1) {
++      let vlen
++      try { vlen = readVarint(b, st) } catch { break }
++      const val = b.subarray(st.p, st.p + vlen); st.p += vlen
++      entries.push([key, val])
++    }
++  }
++  return entries
++}
++
++/** 从 key 里解析出「站点 key 名」（`_<origin>\x00[\x00|\x01]<name>`）。 */
++function localStorageKeyName(rawKey) {
++  const s = rawKey.toString('latin1')
++  const i = s.indexOf('\x00')
++  if (i < 0) return null
++  let rest = s.slice(i + 1)
++  if (rest.startsWith('\x01') || rest.startsWith('\x00')) rest = rest.slice(1)
++  return { origin: s.slice(0, i), name: rest }
++}
++
++/** Chromium 的 localStorage value：首字节 0=UTF-16LE，1=Latin-1。 */
++function decodeValue(v) {
++  if (!v || !v.length) return ''
++  const enc = v[0]
++  const body = v.subarray(1)
++  if (enc === 0) return body.toString('utf16le')
++  return body.toString('latin1')
++}
++
++/** 在任意二进制里裸扫 key（用于 .ldb 未压缩块 / 兜底）。 */
++function scanRaw(buf) {
++  const entries = []
++  const needle = Buffer.from([0x00])
++  let from = 0
++  for (;;) {
++    const i = buf.indexOf(needle, from)
++    if (i < 0) break
++    from = i + 1
++    // 从 key 起点回退找 '_'（origin 以 _ 开头）
++    let start = i
++    while (start > 0 && buf[start] !== 0x5f && i - start < 200) start--
++    if (buf[start] !== 0x5f) continue
++    const key = buf.subarray(start, i)
++    // 值紧跟：varint len + 内容（首字节编码 + 文本）
++    const st = { p: i + 1 }
++    try {
++      const vlen = readVarint(buf, st)
++      if (!vlen || vlen > 4096 || st.p + vlen > buf.length) continue
++      entries.push([key, buf.subarray(st.p, st.p + vlen)])
++    } catch { /* ignore */ }
++  }
++  return entries
++}
++
++/** 读一个 leveldb 目录里的全部键值（WAL 完整解析 + 其余文件裸扫）。 */
++async function readLevelDbDir(dir) {
++  const tmp = mkdtempSync(join(tmpdir(), 'chrome-ls-'))
++  const entries = []
++  try {
++    let files = []
++    try { files = readdirSync(dir) } catch { return entries }
++    for (const f of files) {
++      if (!/\.(log|ldb)$/.test(f)) continue
++      const src = join(dir, f)
++      const dst = join(tmp, f)
++      try { copyFileSync(src, dst) } catch { continue }
++      let buf
++      try { buf = readFileSync(dst) } catch { continue }
++      if (f.endsWith('.log')) {
++        for (const rec of logRecords(buf)) entries.push(...batchEntries(rec))
++      }
++      entries.push(...scanRaw(buf))
++    }
++  } finally {
++    try { rmSync(tmp, { recursive: true, force: true }) } catch { /* ignore */ }
++  }
++  return entries
++}
++
++function pickFromEntries(entries, hostname, keys) {
++  const want = String(hostname).toLowerCase()
++  const map = new Map()
++  for (const [k, v] of entries) {
++    const parsed = localStorageKeyName(k)
++    if (!parsed) continue
++    const origin = parsed.origin.toLowerCase()
++    if (!origin.includes(want)) continue
++    if (!keys.includes(parsed.name)) continue
++    map.set(parsed.name, decodeValue(v))
++  }
++  return map
++}
++
++function unwrap(raw) {
++  const s = String(raw ?? '')
++  if (!s) return ''
++  try {
++    const o = JSON.parse(s)
++    if (o && typeof o === 'object') return o.value == null ? '' : String(o.value)
++  } catch { /* 裸字符串 */ }
++  return s
++}
++
++function unwrapObj(raw) {
++  const s = String(raw ?? '')
++  if (!s) return null
++  try {
++    const o = JSON.parse(s)
++    if (o && typeof o === 'object') return (o.value && typeof o.value === 'object') ? o.value : o
++  } catch { /* ignore */ }
++  return null
++}
++
++/**
++ * 从用户日常 Chromium 系浏览器的 localStorage 读某个站点的登录凭据。
++ * @param {string} hostname
++ * @returns {{jwt:string, org:string, name:string, dir:string}|null}
++ */
++export async function readCredsFromChromiumProfile(hostname) {
++  const keys = ['MAGIC:user:authorization', 'user:authorization', 'MAGIC:user:organizationCode', 'user:organizationCode', 'MAGIC:user:userInfo', 'user:userInfo']
++  for (const dir of listChromiumLevelDbDirs()) {
++    const entries = await readLevelDbDir(dir)
++    if (!entries.length) continue
++    const map = pickFromEntries(entries, hostname, keys)
++    const pick = (...names) => { for (const n of names) { const v = unwrap(map.get(n)); if (v) return v } return '' }
++    const jwt = pick('MAGIC:user:authorization', 'user:authorization')
++    const org = pick('MAGIC:user:organizationCode', 'user:organizationCode')
++    if (jwt.startsWith('eyJ') && org) {
++      const uiRaw = map.get('MAGIC:user:userInfo') ?? map.get('user:userInfo')
++      const ui = unwrapObj(uiRaw) || {}
++      const name = String(ui.phone || ui.email || ui.nickname || ui.real_name || '')
++      return { jwt, org, name, dir }
++    }
++  }
++  return null
++}
+\ No newline at end of file
+diff --git a/src/firefox-profile-creds.mjs b/src/firefox-profile-creds.mjs
+new file mode 100644
+index 0000000..47ab0cd
+--- /dev/null
++++ b/src/firefox-profile-creds.mjs
+@@ -0,0 +1,167 @@
++// 从用户日常 Firefox profile 的 localStorage 读登录态（handoff 用）。
++//
++// ═══ 为什么需要它（2026-12-07）══════════════════════════════════════════
++// ①′「用上面选定的浏览器走 Google 登录」打开的是用户**日常 profile 的 FF**
++// （同一窗口新标签页），登录态存在那个 profile 的 localStorage 里；插件自己
++// 拉起的窗口是**另一个临时 profile**，两边 localStorage/cookie 不共享，
++// 所以插件永远读不到 —— 用户会看到「已打开登录页…但没反应」。
++//
++// 这里直接从用户日常 FF profile 的 storage sqlite 读（只读）：
++//   <profile>/storage/default/https+++<host>/ls/data.sqlite
++// Firefox 的 localStorage 格式：key 为 UTF-16LE BLOB，value 为 UTF-8 BLOB。
++// ⚠ 先复制 sqlite(+wal/shm) 到临时目录再读，绝不写原文件、不锁用户浏览器。
++//
++// 已知 key（新老两套）：
++//   旧: MAGIC:user:authorization / MAGIC:user:organizationCode / MAGIC:user:userInfo
++//   新: user:authorization / user:organizationCode / user:userInfo（Lighthouse 前端）
++// 值可能是裸字符串，也可能是 JSON `{key,value}`（新版是后者）。
++
++import { existsSync, readFileSync, readdirSync, copyFileSync, mkdtempSync, rmSync, statSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++
++/** Firefox 配置根目录（只读用；按平台；兼容宿主环境变量被裁剪的情况）。 */
++function firefoxRoot() {
++  if (process.platform === 'win32') {
++    const home = process.env.USERPROFILE
++      || (process.env.HOMEDRIVE && process.env.HOMEPATH ? process.env.HOMEDRIVE + process.env.HOMEPATH : '')
++      || process.env.HOME
++      || ''
++    const appData = process.env.APPDATA || (home ? join(home, 'AppData', 'Roaming') : '')
++    return join(appData, 'Mozilla', 'Firefox')
++  }
++  if (process.platform === 'darwin') return join(process.env.HOME || '', 'Library', 'Application Support', 'Firefox')
++  return join(process.env.HOME || '', '.mozilla', 'firefox')
++}
++
++/** 列出本机 Firefox profile 目录（profiles.ini + Profiles 目录扫描）。 */
++export function listFirefoxProfiles() {
++  const root = firefoxRoot()
++  const out = []
++  try {
++    const text = readFileSync(join(root, 'profiles.ini'), 'utf8')
++    let section = ''
++    for (const line of text.split(/\r?\n/)) {
++      const sec = line.match(/^\[(.+)\]$/)
++      if (sec) { section = sec[1]; continue }
++      const kv = line.match(/^([^=]+)=(.*)$/)
++      if (!kv) continue
++      if (/^Profile/i.test(section) && kv[1].trim() === 'Path') {
++        const v = kv[2].trim()
++        out.push(/^[A-Za-z]:|^\//.test(v) ? v : join(root, v))
++      }
++    }
++  } catch { /* ignore */ }
++  try {
++    for (const name of readdirSync(join(root, 'Profiles'))) {
++      const p = join(root, 'Profiles', name)
++      try { if (statSync(p).isDirectory()) out.push(p) } catch { /* ignore */ }
++    }
++  } catch { /* ignore */ }
++  return [...new Set(out)]
++}
++
++/** Firefox 的 origin 目录名：https+++host（端口用 + 分隔）。 */
++function originDirNames(hostname) {
++  const h = String(hostname).toLowerCase()
++  return [`https+++${h}`, `https+++${h.replace(/:/g, '+')}`, `http+++${h}`, `http+++${h.replace(/:/g, '+')}`]
++}
++
++/** 用当前运行时打开 sqlite（bun:sqlite 或 node:sqlite）。只读副本。 */
++async function queryData(dbPath) {
++  if (typeof Bun !== 'undefined') {
++    const { Database } = await import('bun:sqlite')
++    const db = new Database(dbPath, { readonly: true })
++    try { return db.query('SELECT key, value FROM data').all() } finally { try { db.close() } catch { /* ignore */ } }
++  }
++  const { DatabaseSync } = await import('node:sqlite')
++  const db = new DatabaseSync(dbPath, { readOnly: true })
++  try { return db.prepare('SELECT key, value FROM data').all() } finally { try { db.close() } catch { /* ignore */ } }
++}
++
++function bytesToBuffer(v) {
++  if (v == null) return Buffer.alloc(0)
++  if (Buffer.isBuffer(v)) return v
++  if (v instanceof Uint8Array) return Buffer.from(v)
++  return Buffer.from(String(v), 'binary')
++}
++
++/** key 列：不同运行时返回 string（已解码）或 UTF-16LE BLOB；value 列是 UTF-8 BLOB。 */
++function decodeKey(k) {
++  if (typeof k === 'string') return k
++  const b = bytesToBuffer(k)
++  try { return b.toString('utf16le') } catch { return b.toString('utf8') }
++}
++function decodeValue(v) {
++  return bytesToBuffer(v).toString('utf8')
++}
++
++/** value 可能是裸字符串，也可能是 JSON `{key,value}`。 */
++function unwrapValue(raw) {
++  const s = String(raw ?? '')
++  if (!s) return ''
++  try {
++    const o = JSON.parse(s)
++    if (o && typeof o === 'object') return o.value == null ? '' : (typeof o.value === 'string' ? o.value : JSON.stringify(o.value))
++  } catch { /* 裸字符串 */ }
++  return s
++}
++function unwrapObject(raw) {
++  const s = String(raw ?? '')
++  if (!s) return null
++  try {
++    const o = JSON.parse(s)
++    if (o && typeof o === 'object') return (o.value && typeof o.value === 'object') ? o.value : o
++  } catch { /* ignore */ }
++  return null
++}
++
++/**
++ * 从用户日常 Firefox profile 读取某个站点的登录凭据。
++ * @param {string} hostname  站点主机名（如 www.magicrew.ai）
++ * @returns {Promise<{jwt:string, org:string, name:string, profile:string}|null>}
++ */
++export async function readCredsFromFirefoxProfile(hostname) {
++  for (const profile of listFirefoxProfiles()) {
++    for (const origin of originDirNames(hostname)) {
++      const lsDir = join(profile, 'storage', 'default', origin, 'ls')
++      const dbFile = join(lsDir, 'data.sqlite')
++      if (!existsSync(dbFile)) continue
++      const tmp = mkdtempSync(join(tmpdir(), 'ffls-'))
++      try {
++        for (const f of ['data.sqlite', 'data.sqlite-wal', 'data.sqlite-shm']) {
++          const src = join(lsDir, f)
++          if (existsSync(src)) copyFileSync(src, join(tmp, f))
++        }
++        const rows = await queryData(join(tmp, 'data.sqlite'))
++        const map = new Map()
++        for (const row of rows) map.set(decodeKey(row.key), decodeValue(row.value))
++        const pick = (...keys) => {
++          for (const k of keys) {
++            if (!map.has(k)) continue
++            const v = unwrapValue(map.get(k))
++            if (v) return v
++          }
++          return ''
++        }
++        const obj = (...keys) => {
++          for (const k of keys) {
++            if (!map.has(k)) continue
++            const o = unwrapObject(map.get(k))
++            if (o) return o
++          }
++          return null
++        }
++        const jwt = pick('MAGIC:user:authorization', 'user:authorization')
++        const org = pick('MAGIC:user:organizationCode', 'user:organizationCode')
++        if (jwt.startsWith('eyJ') && org) {
++          const ui = obj('MAGIC:user:userInfo', 'user:userInfo') || {}
++          const name = String(ui.phone || ui.email || ui.nickname || ui.real_name || '')
++          return { jwt, org, name, profile }
++        }
++      } catch { /* 文件被锁/格式不符 —— 下一轮再试 */ }
++      finally { try { rmSync(tmp, { recursive: true, force: true }) } catch { /* ignore */ } }
++    }
++  }
++  return null
++}
+\ No newline at end of file
+diff --git a/src/magicrew-bidi.mjs b/src/magicrew-bidi.mjs
+new file mode 100644
+index 0000000..9992b41
+--- /dev/null
++++ b/src/magicrew-bidi.mjs
+@@ -0,0 +1,427 @@
++// magicrew 浏览器登录 · Firefox 通路（WebDriver BiDi）。
++//
++// ═══ 为什么 Firefox 要单独一条通路 ═══════════════════════════════════
++// Chromium 系（Chrome / Edge / Brave / Chromium）走 CDP —— 见 magicrew-browser.mjs，
++// 那条链路**一行不改**。
++// Firefox 161 **已删除 CDP**（实测：`--remote-debugging-port=0` 起的是 BiDi，
++// `/session` 直接 400 "incorrect Upgrade header"），所以 Firefox 走 WebDriver BiDi：
++// 同样起一次性 profile 的 FF，用 BiDi 的 script.evaluate 读 localStorage 拿 JWT。
++//
++// ═══ 实测记录（Firefox 161.0.1，本机 2026-12-04）═══════════════════════
++// ① 端点：`--remote-debugging-port=0` 起 BiDi 服务，端口写在
++//    **profile 目录下的 WebDriverBiDiServer.json**（{ws_host, ws_port}），
++//    stdout 也会打 "WebDriver BiDi listening on ws://127.0.0.1:<port>"。
++//    —— 读文件比解析 stdout 稳（stdout 可能被吞）。
++// ② WebSocket 路径必须是 **`/session`**：`/` 连不上（101 前就 404），
++//    `/session` 才 101 Switching Protocols。
++// ③ 协议形状（实测报文，非记忆）：
++//    session.new          → { sessionId, capabilities: { browserVersion, 'moz:profile', ... } }
++//    browsingContext.getTree → { contexts: [{ context: "<uuid>", url, ... }] }
++//    script.evaluate      → { type: 'success', result: { type: 'string', value: '<字符串>' } }
++//    session.end          → {}
++//    ⚠ evaluate 的返回值在 `result.value`（**不是** CDP 的 result.result.value）。
++// ④ 与用户已在跑的 Firefox **互不干扰**（实测）：
++//    `--new-instance --no-remote` + 独立 `--profile` 起的新实例，
++//    用户原实例仍存活、其 profile 完好。⚠ 少了 --new-instance/--no-remote
++//    就可能顶掉用户正在用的实例（这正是本机 2026-12-04 那次误伤的原因）。
++//
++// ⚠ 每次登录一个**一次性** profile，用完删（同 CDP 通路）：
++//   复用目录里的 localStorage 还躺着上一个账号的 jwt，浏览器一开就被读到
++//   → 判定「登录完成」→ 关窗 → 拿到的是旧账号。
++
++import { spawn } from 'node:child_process'
++import { existsSync, readFileSync, writeFileSync, mkdirSync, rmSync, readdirSync, statSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { killTree, waitExit } from './proc-cleanup.mjs'
++
++/** 一次性 profile 的落点（与 CDP 通路同一个父目录，便于统一 sweep）。 */
++const BASE = () => join(tmpdir(), 'magpie-providers-hub-login')
++
++/** 找本机 Firefox。 */
++export function findFirefox() {
++  const plat = process.platform
++  const candidates =
++    plat === 'win32'
++      ? [
++          join(process.env.LOCALAPPDATA || '', 'Mozilla\\Firefox\\firefox.exe'),
++          'C:\\Program Files\\Mozilla Firefox\\firefox.exe',
++          'C:\\Program Files (x86)\\Mozilla Firefox\\firefox.exe',
++        ]
++      : plat === 'darwin'
++        ? ['/Applications/Firefox.app/Contents/MacOS/firefox']
++        : ['/usr/bin/firefox', '/usr/lib/firefox/firefox', '/snap/bin/firefox']
++  for (const p of candidates) {
++    try { if (p && existsSync(p)) return p } catch { /* ignore */ }
++  }
++  return null
++}
++
++/** 一次性 profile 目录（名字带 magicrew-login- 前缀，sweep 才认得）。 */
++export function newProfileDir() {
++  const d = join(BASE(), `magicrew-login-ff-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`)
++  mkdirSync(d, { recursive: true })
++  return d
++}
++
++/** 清残留：过期的 magicrew-login-* 一次性 profile（只删本插件造的目录名）。 */
++export function sweepProfiles({ maxAgeMs = 2 * 3600_000 } = {}) {
++  let names = []
++  try { names = readdirSync(BASE()) } catch { return 0 }
++  let removed = 0
++  for (const name of names) {
++    if (!/^magicrew-login-/.test(name)) continue
++    const p = join(BASE(), name)
++    try {
++      const st = statSync(p)
++      if (!st.isDirectory()) continue
++      if (Date.now() - st.mtimeMs < maxAgeMs) continue
++      rmSync(p, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
++      removed++
++    } catch { /* ignore */ }
++  }
++  return removed
++}
++
++/** 等 Firefox 写出 BiDi 端点文件（读文件，不解析 stdout）。 */
++async function waitEndpoint(dir, timeoutMs = 15_000) {
++  const f = join(dir, 'WebDriverBiDiServer.json')
++  const deadline = Date.now() + timeoutMs
++  while (Date.now() < deadline) {
++    try {
++      const raw = JSON.parse(readFileSync(f, 'utf8'))
++      const host = String(raw.ws_host || '127.0.0.1')
++      const port = Number(raw.ws_port)
++      if (port > 0) return { host, port }
++    } catch { /* 还没写出来 */ }
++    await new Promise((r) => setTimeout(r, 250))
++  }
++  return null
++}
++
++/**
++ * 拉起 Firefox 并连上 BiDi。
++ *
++ * ⚠⚠️ **`--new-instance --no-remote` 不能省**（2026-12-04 真机事故）：
++ *    少了它们，Firefox 会复用/顶掉用户**正在使用的**那个实例 ——
++ *    用户正在浏览的窗口当场消失（现象=「火狐崩了」）。
++ *    独立 `--profile` + `--new-instance` = 完全隔离的新实例。
++ *
++ * ⚠ 同 CDP 通路：**必须 `detached: true` + `unref()`** ——
++ *    承载它的 node 进程可能被回收/退出，父进程一死窗口就消失。
++ *
++ * @param {string} url        要打开的登录页
++ * @param {string} [exePath]  指定用哪个 Firefox（载体页选择器传进来；不传 = 自动找）
++ * @returns {Promise<{dir:string, child:import('node:child_process').ChildProcess, ws:WebSocket, send:Function}>}（与 CDP 通路同形状，只是协议不同）
++ */
++export async function launchFirefoxBrowser(url, exePath) {
++  const exe = exePath || findFirefox()
++  if (!exe) throw new Error('本机没找到 Firefox（Firefox 登录通路需要 Firefox）')
++  sweepProfiles()
++  const dir = newProfileDir()
++
++  // ⚠ 禁用无障碍（a11y）层：豆包 / TextInputHost 这类 a11y 客户端会挂到默认开启
++  //    a11y 的窗口上，登录窗出现/消失时在非主线程释放 XPCOM 引用 → Firefox 断言崩溃
++  //    （2026-12-04 真机：用户的 FF 在登录窗开着期间崩了 6 个 content 进程，
++  //      .extra 里记着 AccessibilityClient=Doubao.exe/TextInputHost.exe）。
++  //    登录窗只需要人点鼠标，不需要 a11y。
++  try {
++    writeFileSync(join(dir, 'user.js'),
++      'user_pref("accessibility.force_disabled", 1);\n' +
++      'user_pref("browser.tabs.warnOnClose", false);\n', 'utf8')
++  } catch { /* ignore */ }
++
++  let child
++  try {
++    child = spawn(
++      exe,
++      [
++        `--profile=${dir}`,
++        '--remote-debugging-port=0',
++        // ⚠ 隔离：另起实例、不复用用户已开的那个
++        '--new-instance',
++        '--no-remote',
++        '--no-first-run',
++        '--no-default-browser-check',
++        '--disable-sync',
++        '--disable-extensions',
++        url,
++      ],
++      {
++        detached: true,
++        stdio: 'ignore',
++        windowsHide: false,
++      },
++    )
++    child.unref?.()
++  } catch (e) {
++    rmSync(dir, { recursive: true, force: true })
++    throw new Error(`Firefox 启动失败：${e?.message ?? e}`)
++  }
++
++  const ep = await waitEndpoint(dir)
++  if (!ep) {
++    await killTree(child.pid, dir)
++    rmSync(dir, { recursive: true, force: true })
++    throw new Error('Firefox 起来了但 15 秒内没写出 BiDi 端点（可能被安全软件拦了远程调试）')
++  }
++
++  // ⚠ 路径必须是 /session：`/` 连不上（实测 101 前就 404）
++  const wsUrl = `ws://${ep.host}:${ep.port}/session`
++  let ws
++  try {
++    ws = new WebSocket(wsUrl)
++  } catch (e) {
++    await killTree(child.pid, dir)
++    rmSync(dir, { recursive: true, force: true })
++    throw new Error(`BiDi 连接失败：${e?.message ?? e}`)
++  }
++
++  try {
++    await new Promise((resolve, reject) => {
++      const t = setTimeout(() => reject(new Error('BiDi 连接超时')), 10_000)
++      ws.addEventListener('open', () => { clearTimeout(t); resolve() })
++      ws.addEventListener('error', (e) => { clearTimeout(t); reject(new Error(`BiDi 连接失败：${e?.message ?? e}`)) })
++    })
++  } catch (e) {
++    try { ws.close() } catch { /* ignore */ }
++    await killTree(child.pid, dir)
++    rmSync(dir, { recursive: true, force: true })
++    throw e
++  }
++
++  // BiDi 的请求/响应配对（id ↔ promise）
++  let nextId = 1
++  const pending = new Map()
++  ws.addEventListener('message', (ev) => {
++    let msg
++    try { msg = JSON.parse(ev.data) } catch { return }
++    if (msg.id == null || !pending.has(msg.id)) return
++    const p = pending.get(msg.id)
++    pending.delete(msg.id)
++    if (msg.type === 'error' || msg.error) p.reject(new Error(msg.message || JSON.stringify(msg.error ?? msg)))
++    else p.resolve(msg.result)
++  })
++  // ⚠ ws 一关，所有在途请求必须立刻 reject —— 否则 `browser.close` 之后
++  //    紧跟的 `session.end` 会永远等不到响应，closeSession 直接挂死
++  //    （2026-12-04 真机验证时踩到：脚本跑了 240s 超时被杀）。
++  const failPending = (why) => {
++    for (const [, p] of pending) { try { p.reject(new Error(why)) } catch { /* ignore */ } }
++    pending.clear()
++  }
++  ws.addEventListener('close', () => failPending('连接已关闭'))
++  ws.addEventListener('error', () => failPending('连接错误'))
++  const send = (method, params = {}, timeoutMs = 10_000) => {
++    const id = nextId++
++    return new Promise((resolve, reject) => {
++      const timer = setTimeout(() => {
++        pending.delete(id)
++        reject(new Error(`BiDi 命令超时：${method}`))
++      }, timeoutMs)
++      pending.set(id, {
++        resolve: (v) => { clearTimeout(timer); resolve(v) },
++        reject: (e) => { clearTimeout(timer); reject(e) },
++      })
++      try {
++        ws.send(JSON.stringify({ id, method, params }))
++      } catch (e) {
++        clearTimeout(timer)
++        pending.delete(id)
++        reject(e)
++      }
++    })
++  }
++
++  // 建会话（BiDi 要求先 session.new，后续命令才认这个 session）
++  try {
++    await send('session.new', { capabilities: { alwaysMatch: {} } })
++  } catch (e) {
++    try { ws.close() } catch { /* ignore */ }
++    failPending('会话建立失败')
++    await killTree(child.pid, dir)
++    rmSync(dir, { recursive: true, force: true })
++    throw new Error(`BiDi 会话建立失败：${e?.message ?? e}`)
++  }
++
++  return { kind: 'bidi', dir, child, ws, send }
++}
++
++/**
++ * 把本实例的浏览器窗口带到前台（仅 Windows；找不到就静默放弃）。
++ * @param {string} profileDir 本实例的一次性 profile（命令行匹配用）
++ * @param {string} imageName  映像名
++ */
++export async function bringToFront(profileDir, imageName = 'firefox.exe', timeoutMs = 15_000) {
++  if (process.platform !== 'win32' || !profileDir) return false
++  const ps = `$d='${String(profileDir).replace(/'/g, "''")}';` +
++    `Add-Type -Namespace Win -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd); [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);' -ErrorAction SilentlyContinue;` +
++    `$found=$false;` +
++    `foreach ($pr in (Get-CimInstance Win32_Process | Where-Object { $_.Name -eq '${imageName.replace(/'/g, "''")}' -and $_.CommandLine -like ('*' + $d + '*') })) {` +
++    `  $p = Get-Process -Id $pr.ProcessId -ErrorAction SilentlyContinue;` +
++    `  if ($p -and $p.MainWindowHandle -ne 0) { [Win.U]::ShowWindow($p.MainWindowHandle, 9) | Out-Null; [Win.U]::SetForegroundWindow($p.MainWindowHandle) | Out-Null; $found=$true; break }` +
++    `}; if ($found) { 'FRONTED' } else { 'NO-WINDOW' }`
++  const deadline = Date.now() + timeoutMs
++  while (Date.now() < deadline) {
++    const out = await new Promise((resolve) => {
++      let buf = ''
++      try {
++        const k = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps],
++          { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
++        k.stdout?.on('data', (b) => { buf += b.toString() })
++        k.on('exit', () => resolve(buf))
++        k.on('error', () => resolve(''))
++        setTimeout(() => { try { k.kill() } catch { /* ignore */ } ; resolve(buf) }, 10_000)
++      } catch { resolve('') }
++    })
++    if (/FRONTED/.test(out)) return true
++    await new Promise((r) => setTimeout(r, 800))
++  }
++  return false
++}
++
++/**
++ * 在页面上下文里读一次 localStorage（返回字符串）。
++ * ⚠ BiDi 的返回形状是 `{ type, result: { type, value } }` —— 值在 **result.value**。
++ *
++ * ⚠ 选 tab 的口径与 CDP 通路一致：**优先挑 URL 含 hostFragment 的页**，
++ *   挑不到就把所有页挨个试一遍（登录可能开新标签：微信/Google 授权页）。
++ *   ⚠ 必须挨个试 —— 每个 context 的 localStorage 是各自 origin 独立的，
++ *   只读第一个 tab 会永远读不到凭据。
++ */
++async function evaluate(session, expression, hostFragment) {
++  const tree = await session.send('browsingContext.getTree', {})
++  const contexts = tree?.contexts ?? []
++  if (!contexts.length) throw new Error('没有可用的页面上下文')
++  const frag = String(hostFragment ?? '').toLowerCase()
++  const matched = frag
++    ? contexts.filter((c) => String(c?.url ?? '').toLowerCase().includes(frag))
++    : []
++  // 匹配到的优先；匹配不到就把全部 context 都试一遍
++  const ordered = [...matched, ...contexts.filter((c) => !matched.includes(c))]
++  for (const ctx of ordered) {
++    if (!ctx?.context) continue
++    try {
++      const reply = await session.send('script.evaluate', {
++        expression,
++        target: { context: ctx.context },
++        awaitPromise: true,
++        resultOwnership: 'none',
++      })
++      if (reply?.type === 'exception') continue
++      const v = reply?.result?.value
++      if (typeof v === 'string' && v) return v
++    } catch { /* 这个 context 不行（可能正在导航）—— 试下一个 */ }
++  }
++  return ''
++}
++
++/** 从页面 localStorage 取 jwt + 组织码 + 显示名（一次求值）。
++ *
++ * ⚠ 2026-12-07：letsmagic 前端换成 "Lighthouse Engine" 新架构后，登录态从
++ *    `MAGIC:user:authorization` 改存 **`user:authorization`**（值仍是 `{key,value}`
++ *    对象；同套还有 `user:organizationCode` / `user:userInfo`）。两套 key 都认，
++ *    兼容旧版页面（magicrew.ai 国际站可能还是旧前端）。
++ */
++const READ_CREDS = `(() => {
++  const raw = (k) => { try { return localStorage.getItem(k) || "" } catch { return "" } }
++  const pick = (k) => {
++    const s = raw(k)
++    if (!s) return ""
++    try { const o = JSON.parse(s); return typeof o === "object" && o ? String(o.value ?? "") : String(s) } catch { return s }
++  }
++  const obj = (k) => {
++    try { const o = JSON.parse(raw(k)); return (o && typeof o === "object" ? (o.value ?? o) : null) || null } catch { return null }
++  }
++  const pickAny = (...keys) => { for (const k of keys) { const v = pick(k); if (v) return v } return "" }
++  const objAny = (...keys) => { for (const k of keys) { const v = obj(k); if (v) return v } return null }
++  const jwt = pickAny("MAGIC:user:authorization", "user:authorization")
++  const org = pickAny("MAGIC:user:organizationCode", "user:organizationCode")
++  if (!jwt || !jwt.startsWith("eyJ") || !org) return ""
++  const ui = objAny("MAGIC:user:userInfo", "user:userInfo") || {}
++  const name = String(ui.phone || ui.email || ui.nickname || ui.real_name || "")
++  return JSON.stringify({ jwt, org, name })
++})()`
++
++/**
++ * 轮询读凭据，直到拿到（且与 baseline 不同）或超时。
++ * @param {object} session  launchFirefoxBrowser 的返回值
++ * @param {string} hostFragment  登录页 URL 里应包含的片段（用于挑 tab，与 CDP 通路同口径）
++ */
++export async function waitForCreds(session, hostFragment, { timeout = 300_000, interval = 1500, baseline = null, pollExtra = null, shouldStop = null } = {}) {
++  const deadline = Date.now() + timeout
++  while (Date.now() < deadline) {
++    // ①″ 已从日常浏览器读到凭据并 settle → 立即收工
++    if (typeof shouldStop === 'function' && shouldStop()) return null
++    // 额外的凭据来源（可选）
++    if (typeof pollExtra === 'function') {
++      try { const extra = await pollExtra(); if (extra) return extra } catch { /* 下一轮 */ }
++    }
++    try {
++      const raw = await evaluate(session, READ_CREDS, hostFragment)
++      if (raw) {
++        const o = JSON.parse(raw)
++        if (o?.jwt?.startsWith('eyJ') && o?.org) {
++          const same = baseline && o.jwt === baseline.jwt && o.org === baseline.org
++          if (!same) return o
++        }
++      }
++    } catch { /* 页面还在加载 / context 换了 —— 下一轮再试 */ }
++    await new Promise((r) => setTimeout(r, interval))
++  }
++  return null
++}
++
++/**
++ * 杀整棵进程树（Windows 上 process.kill 只杀 launcher，子进程会变孤儿）。
++ *
++ * ⚠⚠️ **`taskkill /T` 不够**（2026-12-04 实测）：Firefox 用 `-no-remote` 起的实例，
++ *    其子进程（contentproc / socket process）会**脱离 launcher 的进程树**，
++ *    `/T` 杀不到 → 它们变成孤儿，继续占着 profile 里的 sqlite 文件锁，
++ *    于是 `rmSync(profile)` 报 "Device or resource busy"，登录目录删不掉、
++ *    且孤儿进程一直跑着（实测残留 4 个 firefox.exe 活了十几分钟）。
++ *    ⇒ 兜底：**按 profile 路径**把该实例的所有进程找出来再杀
++ *      （命令行里带 `--profile=<dir>` 的就是它，包括它的 contentproc）。
++ *
++ * ⚠⚠️ **绝不能只凭 pid 就 taskkill**（2026-12-04 真机事故：用户的 Firefox 崩了）：
++ *    launcher 可能早已退出，Windows 会**复用 pid**；此时 `taskkill /PID <复用后的pid> /T /F`
++ *    会把无辜进程（可能正是用户日常的 Firefox）整棵树强杀。
++ *    ⇒ 杀之前必须**校验该 pid 的命令行仍带本实例的 profile 路径**；
++ *      校验不通过（或查询失败）就**不按 pid 杀**，只走 killByProfile 的路径匹配。
++ *
++ * （实现在 proc-cleanup.mjs —— 三条通路 CDP / Firefox BiDi / Chrome-bidi 共用一份，
++ *   避免三处各写一遍又漂移。）
++ */
++
++/**
++ * 关 Firefox：**优雅优先**，绝不先强杀。
++ *
++ * ⚠️ 2026-12-04 真机事故的修法：上一版直接 `session.end` + taskkill /T /F。
++ *    Firefox 的登录窗和用户日常窗共享 Windows 的 a11y（无障碍）层
++ *    （豆包 / TextInputHost 这类客户端），强杀会在非主线程释放 XPCOM 引用，
++ *    触发 `MOZ_RELEASE_ASSERT(NS_IsMainThread())` —— 用户看到的「火狐崩了」。
++ *    现在：① `browser.close`（BiDi 标准关窗命令，实测 1.25s 自退）
++ *         ② 等进程**自己退出**（最多 8s）
++ *         ③ 只有赖着不走才落到校验过的强杀。
++ */
++export async function closeSession(session) {
++  if (!session) return
++  // 只发 browser.close（BiDi 标准关窗；实测 1.25s 自退）。
++  // ⚠ 不要紧跟 session.end：浏览器一开始退，ws 就断，session.end 的响应永远等不到
++  //   ——上一版就挂死在这（2026-12-04 验证脚本 240s 超时）。
++  try { await session.send('browser.close', {}, 5000) } catch { /* ignore */ }
++  try { session.ws?.close() } catch { /* ignore */ }
++  await waitExit(session.child?.pid, 8000)
++  await killTree(session.child?.pid, session.dir)
++  // ⚠ 等进程真正退出再删：Firefox 的子进程被杀后，profile 里的文件锁要过一会儿才松，
++  //    立刻 rm 会 EBUSY/EPERM 失败 → 留下垃圾目录（实测踩到：一次残留）。
++  await waitExit(session.child?.pid, 3000)
++  const dir = session.dir
++  if (!dir) return
++  // ⚠ rmSync 的 maxRetries/retryDelay 才是对付 Windows 文件锁的正确参数（手写 sleep 重试不覆盖 EPERM）
++  for (let i = 0; i < 3; i++) {
++    try {
++      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 })
++      return
++    } catch { await new Promise((r) => setTimeout(r, 500)) }
++  }
++}
+diff --git a/src/magicrew-browser.mjs b/src/magicrew-browser.mjs
+index c91640d..33b5351 100644
+--- a/src/magicrew-browser.mjs
++++ b/src/magicrew-browser.mjs
+@@ -48,6 +48,8 @@ import { existsSync, readFileSync, mkdirSync, readdirSync, rmSync, statSync, unl
+ import { tmpdir } from 'node:os'
+ import { join } from 'node:path'
+ import { execFileSync } from 'node:child_process'
++import { listBrowserOptions, resolveBrowser } from './browser-registry.mjs'
++import { killTree, waitExit } from './proc-cleanup.mjs'
+ 
+ /**
+  * 一次性 Chromium profile 的落点。
+@@ -98,17 +100,20 @@ export function findDefaultBrowser() {
+ export const GOOGLE_HANDOFF_KEY = 'google-handoff'
+ 
+ /**
+- * 用**用户日常浏览器**开 URL —— 没有 --user-data-dir，没有 --remote-debugging-port，
+- * 纯按 URL 把它交给系统默认处理。给 ② 的 Google 登录跳用：
+- * 跳过去的正是用户自己的已登录窗口。
++ * 用**上面选定的**浏览器（用户 12-04 要求）或用户日常浏览器开 URL ——
++ * 没有 --user-data-dir，没有 --remote-debugging-port，纯按 URL 交给系统默认处理：
++ * 跳过去的正是该浏览器**用户自己的已登录实例**（有 Google 会话的那个）。
+  *
+- * 开成功后在 `session` 上落 `defaultProfileBound = true`（见文件头），
+- * `closeSession` 据此跳过 profile 删除；`session` 不存在时静默不开。
+- *
+- * 返回 `{ exe }`（开成功了用的是哪一款）或 null（找不到浏览器）。
++ * @param {string} url
++ * @param {object} session      ① 的会话（用来记 defaultProfileBound）
++ * @param {string} [preferExe]  用户在上面选定的浏览器路径；给了就优先用它
++ * @returns {{exe:string}|null}
+  */
+-export function openInDefaultBrowser(url, session) {
+-  const target = findDefaultBrowser()
++export function openInDefaultBrowser(url, session, preferExe) {
++  const preferred = typeof preferExe === 'string' && preferExe.trim() && existsSync(preferExe.trim())
++    ? { exe: preferExe.trim() }
++    : null
++  const target = preferred || findDefaultBrowser()
+   if (!target) return null
+   try { spawn(target.exe, [url], { stdio: 'ignore', detached: true, windowsHide: false }).unref?.() } catch { return null }
+   if (session) session.defaultProfileBound = true
+@@ -120,37 +125,55 @@ export function isDefaultProfileBound(session) {
+   return Boolean(session?.defaultProfileBound)
+ }
+ 
+-/** 找本机 Chromium 内核浏览器。 */
++/** 找本机 Chromium 内核浏览器（兼容旧调用）。只返回**已安装**的。 */
+ export function findBrowser() {
+-  const plat = process.platform
+-  const candidates =
+-    plat === 'win32'
+-      ? [
+-          join(process.env.LOCALAPPDATA || '', 'Google\\Chrome\\Application\\chrome.exe'),
+-          'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+-          'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+-          'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+-          'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+-          'C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe',
+-        ]
+-      : plat === 'darwin'
+-        ? [
+-            '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+-            '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+-            '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+-            '/Applications/Chromium.app/Contents/MacOS/Chromium',
+-          ]
+-        : [
+-            '/usr/bin/google-chrome',
+-            '/usr/bin/chromium',
+-            '/usr/bin/chromium-browser',
+-            '/usr/bin/microsoft-edge',
+-            '/snap/bin/chromium',
+-          ]
+-  for (const p of candidates) {
+-    try { if (p && existsSync(p)) return p } catch { /* ignore */ }
++  const options = listBrowserOptions()
++  return options.find((o) => o.kind === 'chromium' && o.installed)?.path || null
++}
++
++/**
++ * 登录：拉起浏览器打开登录页。按浏览器系分派：
++ *   chromium → CDP 通路（本文件 launchLoginBrowser，逻辑原样不动）
++ *   bidi     → Firefox 通路（magicrew-bidi.mjs，WebDriver BiDi）
++ *
++ * ⚠ 显式传的 exePath 若不存在 → 直接报错，**不静默回退**到别的浏览器
++ *   （用户点了 Chrome 却开了 Edge，比报错更让人困惑）。
++ *
++ * @param {string} [exePath]  用户选定的浏览器路径（载体页选择器传进来；空 = 登记表第一个）
++ * @param {string} [url]      要打开的登录页 URL
++ */
++export async function launchBrowser(exePath, url) {
++  const browser = resolveBrowser(exePath)
++  if (!browser) {
++    throw new Error(
++      exePath
++        ? `指定的浏览器不可用：${typeof exePath === 'string' ? exePath : JSON.stringify(exePath)}（未安装或路径不存在）`
++        : '本机没找到浏览器（需要 Chrome / Edge / Brave / Chromium / Firefox 之一）',
++    )
+   }
+-  return null
++  let session
++  if (browser.adapter === 'cdp-bidi') {
++    // Chrome-bidi：CDP→BiDi 适配层（用户 12-04 指定的 BiDi 栏第二项）
++    const { launchChromeBidi } = await import('./magicrew-chrome-bidi.mjs')
++    session = await launchChromeBidi(url, browser.path)
++  } else if (browser.kind === 'bidi') {
++    // Firefox 走 BiDi 通路（FF 161 起 CDP 已删除）
++    const { launchFirefoxBrowser } = await import('./magicrew-bidi.mjs')
++    session = await launchFirefoxBrowser(url, browser.path)
++  } else {
++    session = await launchLoginBrowser(url, browser.path)
++  }
++  // ⚠ session 记住选定的浏览器路径：①′「用我日常的浏览器走 Google 登录」
++  //   要用**上面选定的**那个浏览器，而不是系统默认顺序（用户 12-04 指明）。
++  session.browserPath = browser.path
++  session.browserLabel = browser.label
++  // 把刚拉起的窗口带到前台（用户反馈"真在拉起但看不到窗口"；窗口可能在后面/最小化）
++  try {
++    const { bringToFront } = await import('./magicrew-bidi.mjs')
++    const imageName = String(browser.path || '').split(/[\\/]/).pop() || 'firefox.exe'
++    void bringToFront(session.dir, imageName).catch?.(() => {})
++  } catch { /* ignore */ }
++  return session
+ }
+ 
+ /** 一次性 profile 目录（插件自己的名字，便于 sweep 识别）。 */
+@@ -237,7 +260,12 @@ async function evaluate(port, hostFragment, expression, timeoutMs = 8000) {
+   }
+ }
+ 
+-/** 从页面 localStorage 取 jwt + 组织码 + 显示名（一次求值）。 */
++/** 从页面 localStorage 取 jwt + 组织码 + 显示名（一次求值）。
++ *
++ * ⚠ 2026-12-07：letsmagic 前端换成 "Lighthouse Engine" 新架构后，登录态从
++ *    `MAGIC:user:authorization` 改存 **`user:authorization`**（值仍是 `{key,value}`
++ *    对象；同套还有 `user:organizationCode` / `user:userInfo`）。两套 key 都认。
++ */
+ const READ_CREDS = `(() => {
+   const raw = (k) => { try { return localStorage.getItem(k) || "" } catch { return "" } }
+   const pick = (k) => {
+@@ -248,10 +276,12 @@ const READ_CREDS = `(() => {
+   const obj = (k) => {
+     try { const o = JSON.parse(raw(k)); return (o && typeof o === "object" ? (o.value ?? o) : null) || null } catch { return null }
+   }
+-  const jwt = pick("MAGIC:user:authorization")
+-  const org = pick("MAGIC:user:organizationCode")
++  const pickAny = (...keys) => { for (const k of keys) { const v = pick(k); if (v) return v } return "" }
++  const objAny = (...keys) => { for (const k of keys) { const v = obj(k); if (v) return v } return null }
++  const jwt = pickAny("MAGIC:user:authorization", "user:authorization")
++  const org = pickAny("MAGIC:user:organizationCode", "user:organizationCode")
+   if (!jwt || !jwt.startsWith("eyJ") || !org) return ""
+-  const ui = obj("MAGIC:user:userInfo") || {}
++  const ui = objAny("MAGIC:user:userInfo", "user:userInfo") || {}
+   const name = String(ui.phone || ui.email || ui.nickname || ui.real_name || "")
+   return JSON.stringify({ jwt, org, name })
+ })()`
+@@ -269,10 +299,12 @@ const READ_CREDS = `(() => {
+  * ⚠️ Windows 上还需 `--no-startup-window` 之外的最小参数集：传 `url` 作为
+  *    首个参数即可；不用 `--app`（会隐藏地址栏，登录页跳转不方便）。
+  *
++ * @param {string} url       要打开的登录页
++ * @param {string} [exePath] 指定用哪个 Chromium 系浏览器（载体页选择器传进来；不传 = findBrowser()）
+  * @returns {Promise<{port:number, dir:string, child:import('node:child_process').ChildProcess}>}
+  */
+-export async function launchLoginBrowser(url) {
+-  const exe = findBrowser()
++export async function launchLoginBrowser(url, exePath) {
++  const exe = exePath || findBrowser()
+   if (!exe) throw new Error('本机没找到 Chrome / Edge / Brave / Chromium（浏览器登录需要其中之一）')
+   sweepProfiles()
+   const dir = newProfileDir()
+@@ -314,17 +346,29 @@ export async function launchLoginBrowser(url) {
+     try { rmSync(dir, { recursive: true, force: true, maxRetries: 2, retryDelay: 150 }) } catch { /* ignore */ }
+     throw new Error('浏览器起来了但 8 秒内没写出调试端口（可能被安全软件拦了远程调试）')
+   }
+-  return { port, dir, child }
++  return { kind: 'cdp', port, dir, child, exe }
+ }
+ 
+ /**
+  * 轮询读凭据，直到拿到（且与 baseline 不同）或超时。
+- * @param {{port:number}} session
++ * 按 session 种类分派：CDP（本文件）或 Firefox BiDi（magicrew-bidi.mjs）。
++ * @param {{kind?:string, port?:number}} session
+  * @param {string} hostFragment  登录页 URL 里应包含的片段（用于挑 target）
+  */
+-export async function waitForCreds(session, hostFragment, { timeout = 300_000, interval = 1500, baseline = null } = {}) {
++export async function waitForCreds(session, hostFragment, opts = {}) {
++  if (session?.kind === 'bidi') {
++    const { waitForCreds: bidiWait } = await import('./magicrew-bidi.mjs')
++    return bidiWait(session, hostFragment, opts)
++  }
++  const { timeout = 300_000, interval = 1500, baseline = null, pollExtra = null, shouldStop = null } = opts
+   const deadline = Date.now() + timeout
+   while (Date.now() < deadline) {
++    // ①″ 已从日常浏览器读到凭据并 settle → 立即收工
++    if (typeof shouldStop === 'function' && shouldStop()) return null
++    // 额外的凭据来源（可选）
++    if (typeof pollExtra === 'function') {
++      try { const extra = await pollExtra(); if (extra) return extra } catch { /* 下一轮 */ }
++    }
+     try {
+       const raw = await evaluate(session.port, hostFragment, READ_CREDS)
+       if (raw) {
+@@ -346,6 +390,14 @@ export async function waitForCreds(session, hostFragment, { timeout = 300_000, i
+ export async function closeSession(session) {
+   if (!session) return
+   if (session.defaultProfileBound) return
++  if (session.adapter === 'cdp-bidi') {
++    const { closeChromeBidi } = await import('./magicrew-chrome-bidi.mjs')
++    return closeChromeBidi(session)
++  }
++  if (session.kind === 'bidi') {
++    const { closeSession: bidiClose } = await import('./magicrew-bidi.mjs')
++    return bidiClose(session)
++  }
+   try {
+     const r = await fetch(`http://127.0.0.1:${session.port}/json/version`, { signal: AbortSignal.timeout(3000) })
+     const v = await r.json()
+@@ -362,22 +414,17 @@ export async function closeSession(session) {
+       })
+     }
+   } catch { /* ignore */ }
++  // ⚠ 先等浏览器自己退（Browser.close 已发）；只有赖着不走才强杀。
++  //   强杀前由 proc-cleanup 校验 pid 归属（防 pid 复用误杀）。
+   const pid = session.child?.pid
+-  if (pid) {
+-    try {
+-      if (process.platform === 'win32') {
+-        await new Promise((resolve) => {
+-          const k = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
+-          k.on('exit', resolve); k.on('error', resolve); setTimeout(resolve, 3000)
+-        })
+-      } else {
+-        try { session.child.kill('SIGKILL') } catch { /* ignore */ }
+-      }
+-    } catch { /* ignore */ }
++  await waitExit(pid, 5000)
++  if (pid || session.dir) {
++    const imageName = String(session.exe || session.browserPath || '').split(/[\\/]/).pop() || 'chrome.exe'
++    await killTree(pid, session.dir, imageName)
+   }
+   const dir = session.dir
+   if (!dir) return
+   for (let i = 0; i < 5; i++) {
+-    try { rmSync(dir, { recursive: true, force: true }); return } catch { await new Promise((r) => setTimeout(r, 300)) }
++    try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }); return } catch { await new Promise((r) => setTimeout(r, 300)) }
+   }
+ }
+diff --git a/src/magicrew-chrome-bidi.mjs b/src/magicrew-chrome-bidi.mjs
+new file mode 100644
+index 0000000..142cad7
+--- /dev/null
++++ b/src/magicrew-chrome-bidi.mjs
+@@ -0,0 +1,186 @@
++// Chrome-bidi 适配器：把本插件用到的 4 个 WebDriver BiDi 命令映射到 Chrome DevTools Protocol。
++//
++// 背景：Chromium 系（Chrome / Edge / Brave / Chromium）没有原生 BiDi 端点（实测 Edge 158
++// 的 /session 是 404），但用户要在 BiDi 栏也能选 Chrome。参考 GoogleChromeLabs/chromium-bidi
++// 的思路：在 CDP 之上包一层最小 BiDi 接口，只实现 waitForCreds 需要的 4 个命令：
++//   session.new                 → 空 sessionId（CDP 不需要建会话）
++//   browsingContext.getTree     → Target.getTargets + Target.getTargetInfo
++//   script.evaluate             → Runtime.evaluate（会话固定在指定 target）
++//   session.end                 → 关浏览器（closeSession 自己做）
++//
++// 与原生 BiDi 的区别（调用方无感）：session 形状一样（{kind:'bidi', send, ...}），
++// waitForCreds / closeSession 一行不改就能用。
++
++import { spawn } from 'node:child_process'
++import { mkdirSync, rmSync, existsSync, readFileSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { killTree, waitExit } from './proc-cleanup.mjs'
++
++const BASE = () => join(tmpdir(), 'magpie-providers-hub-login')
++
++/** 等 CDP 写出 DevToolsActivePort（第一行端口）。 */
++async function waitPort(dir, timeoutMs = 10_000) {
++  const f = join(dir, 'DevToolsActivePort')
++  const deadline = Date.now() + timeoutMs
++  while (Date.now() < deadline) {
++    try {
++      const port = Number(readFileSync(f, 'utf8').split('\n')[0].trim())
++      if (port > 0) return port
++    } catch { /* 还没写出来 */ }
++    await new Promise((r) => setTimeout(r, 250))
++  }
++  return 0
++}
++
++/**
++ * 起 Chrome（CDP 端口 + 一次性 profile），返回一个假装是 BiDi session 的对象。
++ * @param {string} url       登录页
++ * @param {string} exePath   Chrome 可执行文件
++ */
++export async function launchChromeBidi(url, exePath) {
++  if (!exePath || !existsSync(exePath)) throw new Error(`Chrome-bidi 找不到 Chrome：${exePath}`)
++  const dir = join(BASE(), `magicrew-login-cdpbidi-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`)
++  mkdirSync(dir, { recursive: true })
++  for (const f of ['DevToolsActivePort', 'SingletonLock', 'SingletonCookie', 'SingletonSocket', 'lockfile']) {
++    try { rmSync(join(dir, f), { force: true }) } catch { /* ignore */ }
++  }
++
++  let child
++  try {
++    child = spawn(exePath, [
++      `--user-data-dir=${dir}`,
++      '--remote-debugging-port=0',
++      '--no-first-run',
++      '--no-default-browser-check',
++      '--disable-features=Translate,MediaRouter',
++      '--disable-background-networking',
++      '--disable-sync',
++      '--disable-extensions',
++      url,
++    ], { detached: true, stdio: 'ignore', windowsHide: false })
++    child.unref?.()
++  } catch (e) {
++    rmSync(dir, { recursive: true, force: true })
++    throw new Error(`Chrome-bidi 启动失败：${e?.message ?? e}`)
++  }
++
++  const port = await waitPort(dir)
++  if (!port) {
++    await killTree(child.pid, dir)
++    throw new Error('Chrome 起来了但 8 秒内没写出调试端口')
++  }
++
++  // 建一个 CDP 根连接（/json/version 的 webSocketDebuggerUrl），
++  // 用它做 Target.getTargets / Target.attachToTarget / Runtime.evaluate。
++  let root
++  try {
++    const v = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(4000) }).then((r) => r.json())
++    root = new WebSocket(v.webSocketDebuggerUrl)
++  } catch (e) {
++    await killTree(child.pid, dir)
++    throw new Error(`CDP 连接失败：${e?.message ?? e}`)
++  }
++
++  let nextId = 1
++  const pending = new Map()
++  const attached = new Map() // sessionId → targetId
++  let activeSessionId = ''
++
++  const sendRaw = (ws, method, params, sessionId) => {
++    const id = nextId++
++    return new Promise((resolve, reject) => {
++      pending.set(id, { resolve, reject, ws })
++      const msg = { id, method, params }
++      if (sessionId) msg.sessionId = sessionId
++      try { ws.send(JSON.stringify(msg)) } catch (e) { pending.delete(id); reject(e) }
++    })
++  }
++  const onMessage = (ev) => {
++    let msg
++    try { msg = JSON.parse(ev.data) } catch { return }
++    if (msg.id == null || !pending.has(msg.id)) return
++    const p = pending.get(msg.id)
++    pending.delete(msg.id)
++    if (msg.error) p.reject(new Error(msg.error.message || JSON.stringify(msg.error)))
++    else p.resolve(msg.result)
++  }
++  root.addEventListener('message', onMessage)
++  try {
++    await new Promise((resolve, reject) => {
++      const t = setTimeout(() => reject(new Error('CDP 握手超时')), 8000)
++      root.addEventListener('open', () => { clearTimeout(t); resolve() })
++      root.addEventListener('error', (e) => { clearTimeout(t); reject(e) })
++    })
++  } catch (e) {
++    try { root.close() } catch { /* ignore */ }
++    await killTree(child.pid, dir)
++    throw e
++  }
++
++  /**
++   * BiDi 命令分派（形状与原生 BiDi 一致，waitForCreds 可直接用）。
++   */
++  const send = async (method, params = {}) => {
++    if (method === 'session.new') {
++      return { sessionId: 'chrome-bidi', capabilities: { browserName: 'chrome', webSocketUrl: `ws://127.0.0.1:${port}/cdp-bidi` } }
++    }
++
++    if (method === 'browsingContext.getTree') {
++      const { targetInfos } = await sendRaw(root, 'Target.getTargets', {}, activeSessionId || undefined)
++      const contexts = (targetInfos || [])
++        .filter((t) => t.type === 'page')
++        .map((t) => ({ context: t.targetId, url: t.url || '', title: t.title || '' }))
++      return { contexts }
++    }
++
++    if (method === 'script.evaluate') {
++      const context = params?.target?.context
++      if (!context) return { type: 'exception', result: { type: 'string', value: '' } }
++      // attachToTarget 是每个 target 一条独立 WS；这里用 flat session（root WS + sessionId）
++      let sid = attached.get(context)
++      if (!sid) {
++        const r = await sendRaw(root, 'Target.attachToTarget', { targetId: context, flatten: true }, activeSessionId || undefined)
++        sid = r.sessionId
++        if (!sid) return { type: 'exception', result: { type: 'string', value: '' } }
++        attached.set(context, sid)
++      }
++      const expr = String(params.expression ?? '')
++      const r = await sendRaw(root, 'Runtime.evaluate', {
++        expression: expr,
++        awaitPromise: Boolean(params.awaitPromise),
++        returnByValue: true,
++      }, sid)
++      if (r?.exceptionDetails) return { type: 'exception', result: { type: 'string', value: '' } }
++      const value = r?.result?.value
++      return { type: 'success', result: { type: typeof value, value: value ?? '' }, realm: '' }
++    }
++
++    if (method === 'session.end') {
++      return {}
++    }
++
++    throw new Error(`Chrome-bidi 不支持的命令：${method}`)
++  }
++
++  // sendRaw 暴露给收尾用（优雅 Browser.close 走 CDP 根连接）
++  return {
++    kind: 'bidi', adapter: 'cdp-bidi', dir, child, ws: root, send, port,
++    sendRaw: (method, params = {}, sessionId) => sendRaw(root, method, params, sessionId),
++  }
++}
++
++/** Chrome-bidi 的收尾：先 CDP Browser.close 优雅关，等退出，再校验过的强杀兜底，最后删目录。 */
++export async function closeChromeBidi(session) {
++  if (!session) return
++  // 优雅关闭（CDP 标准命令）；发完等浏览器自己退
++  try { await session.sendRaw?.('Browser.close', {}) } catch { /* ignore */ }
++  try { session.ws?.close() } catch { /* ignore */ }
++  await waitExit(session.child?.pid, 6000)
++  await killTree(session.child?.pid, session.dir, 'chrome.exe')
++  const dir = session.dir
++  if (!dir) return
++  for (let i = 0; i < 3; i++) {
++    try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }); return } catch { await new Promise((r) => setTimeout(r, 500)) }
++  }
++}
+diff --git a/src/magicrew.mjs b/src/magicrew.mjs
+index b0b0d8e..e99ebb7 100644
+--- a/src/magicrew.mjs
++++ b/src/magicrew.mjs
+@@ -31,6 +31,8 @@ import { homedir } from 'node:os'
+ import { join } from 'node:path'
+ import { assignExpiryBands, debugLog } from './shared.mjs'
+ import { isTrustedLoopbackRequest } from './login-security.mjs'
++import { browserSelectOptions } from './browser-registry.mjs'
++import { readCredsFromFirefoxProfile } from './firefox-profile-creds.mjs'
+ 
+ const REQUEST_TIMEOUT_MS = 30_000
+ /** api_key 只活 2 小时，提前 10 分钟续。 */
+@@ -467,9 +469,33 @@ export function makeChannel(site) {
+   const CHANNEL_ID = site.id
+   const DISPLAY_NAME = site.displayName
+ 
+-  /** 承载页 HTML：一键浏览器登录（推荐）/ 手机号+密码 / 粘贴 JWT。 */
+-  function renderLoginPage() {
+-    return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
++  /**
++ * 载体页 HTML：一键浏览器登录（推荐）/ 手机号+密码 / 粘贴 JWT。
++ * 浏览器登录卡片由浏览器登记表渲染（存在的亮、未装的灰、自定义路径可填）。
++ */
++
++/** HTML 转义（进标签体）。 */
++const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
++/** HTML 属性转义（同 esc，够用）。 */
++const escAttr = esc
++
++function renderLoginPage() {
++  const browsers = browserSelectOptions()
++  const card = (b) => {
++    const title = b.note || (b.kind === 'bidi' ? 'WebDriver BiDi' : 'CDP')
++    const tail = b.installed ? '' : '<span class="br-miss">未安装</span>'
++    return `<button class="big br${b.installed ? '' : ' off'}" data-id="${escAttr(b.id)}"${b.installed ? '' : ' disabled'}>
++      <span class="br-label">${esc(b.label)}${tail}</span><span class="br-kind">${esc(title)}</span>
++    </button>`
++  }
++  const cdpCards = browsers.filter((b) => b.kind === 'chromium').map(card).join('')
++  const bidiCards = browsers.filter((b) => b.kind === 'bidi').map(card).join('')
++  const customCard = `
++  <div class="card custom" style="margin-top:14px">
++    <input id="custom-exe" placeholder="浏览器 exe 路径（如 C:\\Program Files\\Mozilla Firefox\\firefox.exe）">
++    <button id="custom-go" style="background:#64748b">用自定义路径登录</button>
++  </div>`
++  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+ <meta name="viewport" content="width=device-width,initial-scale=1">
+ <title>登录 ${DISPLAY_NAME}</title>
+ <style>
+@@ -481,7 +507,14 @@ export function makeChannel(site) {
+   input{width:100%;box-sizing:border-box;padding:9px 12px;border:1px solid #ccc;border-radius:8px;font-size:14px}
+   button{width:100%;padding:11px;margin-top:16px;border:0;border-radius:8px;background:#0ea5e9;color:#fff;font-size:15px;cursor:pointer}
+   button:disabled{opacity:.5;cursor:default}
+-  .big{padding:14px;font-size:16px;background:#16a34a}
++  .big{padding:14px;font-size:16px;background:#16a34a;display:flex;flex-direction:column;align-items:flex-start;gap:2px}
++  .br{grid-column:1/-1}
++  .br.off{background:#9ca3af;opacity:.55;cursor:not-allowed}
++  .br-label{font-size:15px}
++  .br-miss{font-size:11px;color:#fee2e2;margin-left:8px;font-weight:normal}
++  .br-kind{font-size:11px;opacity:.85}
++  .col{margin-top:12px;padding:10px 12px;border:1px solid #ddd;border-radius:10px}
++  .col h2{font-size:13px;margin:0 0 4px;color:#666}
+   .err{color:#e11d48;font-size:13px;margin-top:12px;min-height:18px}
+   .ok{color:#16a34a;font-size:13px;margin-top:12px}
+   .hint{color:#888;font-size:12px;margin-top:8px;line-height:1.6}
+@@ -492,11 +525,20 @@ export function makeChannel(site) {
+ <h1>登录 ${DISPLAY_NAME}</h1>
+ <div class="sub">${site.web}</div>
+ 
+-<button id="browser" class="big">① 一键浏览器登录（推荐）</button>
+-<div class="hint">点它 → 弹出浏览器窗口 → 在里面用微信 / 手机号 / 邮箱 / 飞书 登录 → 登录完成自动接上，无需回来点任何按钮。<br>选 <b>Google</b> 登录时：请点第二个按钮，而不是在弹出的窗口里点你的 Google 账号 —— 插件自己那个窗口里的 Google 会被 Google 拒（「此浏览器或应用可能不安全」）。
++<div class="col" role="group" aria-label="CDP 浏览器">
++  <h2>CDP 通道（Chrome 内核）</h2>
++  ${cdpCards}
++</div>
++<div class="col" role="group" aria-label="BiDi 浏览器">
++  <h2>BiDi 通道（WebDriver BiDi）</h2>
++  ${bidiCards}
+ </div>
+-<button id="google-handoff">①′ 用我日常的浏览器走 Google 登录</button>
+-<div class="hint">用你正在用的浏览器完成 Google 登录 → 登录完成回到这个页面的浏览器会自动接上。两只窗口就是同一张登录页，不要关第二个窗口。</div>
++${customCard}
++<div class="hint">选一个浏览器 → 弹出窗口 → 在里面用微信 / 手机号 / 邮箱 / 飞书登录 → 自动接上，无需回来点任何按钮。Firefox 走 WebDriver BiDi 通路，Chrome / Edge / Brave 走 CDP。<br>若 10 秒内没看到新窗口，请检查任务栏（窗口可能在后面或被最小化），或换另一个浏览器试试。<br>选 <b>Google</b> 登录时：请点下面第二个按钮，而不是在弹出的窗口里点你的 Google 账号 —— 插件自己那个窗口里的 Google 会被 Google 拒（「此浏览器或应用可能不安全」）。</div>
++<button id="google-handoff">①′ 用上面选定的浏览器走 Google 登录</button>
++<div class="hint">只把你上面选定的那个浏览器（你自己的日常实例，不是插件这个窗口）打开到同一张登录页完成 Google 登录。它不会读取任何登录态；登录完成后请点下面的 ①″。</div>
++<button id="profile-login">①″ 读取我日常浏览器的登录态（不打开新窗口）</button>
++<div class="hint">只读本机浏览器 profile 里 ${site.web} 的 localStorage（Firefox / Edge / Chrome 均可，不上传）。适合你已经在日常浏览器里登录过的情况——点了直接接上，连插件窗口都不用开。</div>
+ <div class="err" id="err"></div>
+ 
+ <div class="sep">或</div>
+@@ -523,28 +565,54 @@ const errEl = $('err')
+ const err = (m) => { errEl.textContent = m }
+ const okScreen = () => { document.body.innerHTML = '<h1>登录成功</h1><div class="ok">可以关闭此页面返回 magpie</div>' }
+ async function post(path, body) {
+-  const r = await fetch(path, { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(body || {}) })
++  let r
++  try {
++    r = await fetch(path, {
++      method:'POST',
++      headers:{'content-type':'application/json'},
++      body: JSON.stringify(body || {}),
++    })
++  } catch (e) {
++    // fetch 在网络层失败（不是 HTTP 403/500）：最常见是**这个页面背后的登录服务已经退出**
++    //（换过插件、重启过 magpie、或页面开太久）。NetworkError 不会被后端捕获，必须在这里讲清楚。
++    throw new Error('连不上本地登录服务（NetworkError）—— 这个页面可能已过期。请回到 magpie 重新点一次「登录」，用新打开的页面操作，不要刷新旧页面。')
++  }
+   return r.json()
+ }
+-$('browser').addEventListener('click', async () => {
+-  $('browser').disabled = true
++// 卡片点击 → 用选中的浏览器 id 登录（未安装的按钮是 disabled，点不到）
++document.querySelectorAll('button.br:not(.off)').forEach((btn) => {
++  btn.addEventListener('click', () => browserLogin({ id: btn.dataset.id }, btn))
++})
++$('custom-go').addEventListener('click', () => browserLogin($('custom-exe').value.trim(), $('custom-go')))
++async function browserLogin(which, btn) {
++  btn.disabled = true
+   $('google-handoff').disabled = false
+-  err('已弹出浏览器，请在里面完成登录…（登录成功后这里会自动跳转）')
++  err('正在拉起浏览器…（登录成功后这里会自动跳转）')
+   try {
+-    const r = await post('/api/browser-login')
++    const r = await post('/api/browser-login', { exePath: which })
+     if (!r.ok) throw new Error(r.message || '浏览器登录失败')
+     okScreen()
+-  } catch (e) { err(e.message); $('browser').disabled = false }
+-})
++  } catch (e) { err(e.message); btn.disabled = false }
++}
+ $('google-handoff').addEventListener('click', async () => {
+   $('google-handoff').disabled = true
+   err('已切到你日常的浏览器窗口完成 Google 登录…（两只窗口就是同一张登录页）')
+   try {
+     const r = await post('/api/google-handoff')
+     if (!r.ok) throw new Error(r.message || '交接失败')
+-    err('已用日常浏览器打开登录页 —— 完成后回到弹出浏览器窗口会自动接上')
++    err('已用你选定的浏览器打开登录页 —— 完成登录后点「①″ 读取我日常浏览器的登录态」')
++    $('google-handoff').disabled = false
+   } catch (e) { err(e.message); $('google-handoff').disabled = false }
+ })
++$('profile-login').addEventListener('click', async () => {
++  $('profile-login').disabled = true
++  err('正在读取你日常浏览器的登录态…')
++  try {
++    const r = await post('/api/profile-login')
++    if (!r.ok) throw new Error(r.message || '读取失败')
++    okScreen()
++  } catch (e) { err(e.message); $('profile-login').disabled = false }
++})
+ $('go').addEventListener('click', async () => {
+   const phone = $('phone').value.trim(), password = $('password').value
+   if (!phone || !password) return err('填手机号和密码')
+@@ -583,12 +651,15 @@ $('go-jwt').addEventListener('click', async () => {
+     let server
+     let closed = false
+     let timer
++    // settle 之后 waitForCreds 要能尽快停下（否则插件窗口会多开 5 分钟）
++    let finished = false
+     const closeServer = () => new Promise((resolve) => {
+       if (closed || !server) return resolve()
+       closed = true
+       server.close(() => resolve())
+     })
+     const settle = (ok, value) => {
++      finished = true
+       if (timer !== undefined) clearTimeout(timer)
+       void closeServer()
+       ok ? settleOk(value) : settleFail(value)
+@@ -600,10 +671,9 @@ $('go-jwt').addEventListener('click', async () => {
+       res.end(JSON.stringify(data))
+     }
+ 
+-    // ① 开窗后会话挂在这：Google 交接（②）靠它把 defaultProfileBound 落上去。
+-    //    closeSession 在 settle 前把 session 关了再删 profile，关之前就是这个引用。
++    // ① 开窗后会话挂在这：①″（读取日常浏览器登录态）settle 之后，
++    //    waitForCreds 用它检查是否该提前收工。
+     let activeBrowserSession
+-    const markDefaultBound = () => { if (activeBrowserSession) activeBrowserSession.defaultProfileBound = true }
+ 
+     // ⚠ 先声明再在 listen 决议后赋值（同 astudio）：handler 要读它做同源校验。
+     let port = 0
+@@ -663,19 +733,31 @@ $('go-jwt').addEventListener('click', async () => {
+           return
+         }
+         if (pathname === '/api/browser-login') {
+-          // 一键浏览器登录：拉起 Chrome → 等 localStorage 里的 jwt+org → 关窗 → 签发 key
+-          const { launchLoginBrowser, waitForCreds, closeSession } = await import('./magicrew-browser.mjs')
++          // 一键浏览器登录：拉起选中的浏览器 → 等 localStorage 里的 jwt+org → 关窗 → 签发 key
++          // ⚠ exePath 来自载体页选择器；chromium 走 CDP，Firefox 走 BiDi（分派在 launchBrowser）
++          const { launchBrowser, waitForCreds, closeSession } = await import('./magicrew-browser.mjs')
++          const body = await new Response(req).json().catch(() => ({}))
++          // 选择器传的是 {id:'firefox'|'chrome-bidi'|...}；自定义路径传的是字符串
++          const exePath = body.exePath && typeof body.exePath === 'object'
++            ? { id: String(body.exePath.id ?? '') }
++            : typeof body.exePath === 'string' ? body.exePath.trim() : ''
+           let session
+           try {
+             // 直接开到登录页（/login 实测 200），省得用户再找入口
+-            session = await launchLoginBrowser(`${site.web}/login`)
++            session = await launchBrowser(exePath || undefined, `${site.web}/login`)
+             activeBrowserSession = session
+             // 页面可能落在任意子域，用根域匹配 target（letsmagic.cn / magicrew.ai）
+             const hostFragment = new URL(site.web).hostname.replace(/^www\./, '')
+-            // ② 发生过（走用户日常浏览器）：关窗时不删默认 profile
+-            //     （同一份 window 引用，只挂到另一张 profile 上）
+-            const creds = await waitForCreds(session, hostFragment, { timeout: 300_000 })
+-            if (!creds) throw new Error('浏览器登录超时（5 分钟内未检测到登录完成）')
++            // ①″（读取日常浏览器登录态）成功后 settle 会把 finished 置 true，
++            //    这里提前收工并关掉插件自己的窗口。
++            const creds = await waitForCreds(session, hostFragment, {
++              timeout: 300_000,
++              shouldStop: () => finished,
++            })
++            if (!creds) {
++              if (finished) return // ①″ 已经 settle 过了，不重复报错
++              throw new Error('浏览器登录超时（5 分钟内未检测到登录完成）')
++            }
+             const { jwt, org, name } = creds
+             // 用读到的 JWT 签发 api_key
+             const gw = await issueGatewayKey(site, { token: jwt, organizationCode: org })
+@@ -696,17 +778,50 @@ $('go-jwt').addEventListener('click', async () => {
+           return
+         }
+         if (pathname === '/api/google-handoff') {
+-          // ②：用户日常浏览器跳 Google 那一跳（见 magicrew-browser 文件头）。
+-          // 只能在 ① 已经开窗时触发：同一张登录页 URL，用日常浏览器完成
+-          // Google —— 完成后 302 回站点，CDP 读 ① 的 profile 就够。
++          // ①′（保持上游原语义）：只用**上面选定的**浏览器打开同一张登录页，
++          // 让用户在自己日常 profile 里完成 Google 登录（避开插件窗口的 webdriver 被拒）。
++          // ⚠ 只打开，不读任何东西；要读取登录态请点 ①″。
+           if (!activeBrowserSession) {
+-            return sendJson(res, 200, { ok: false, message: '请先点「① 一键浏览器登录」把登录窗口拉起，再点这个按钮' })
++            return sendJson(res, 200, { ok: false, message: '请先点上面任一浏览器按钮把登录窗口拉起，再点这个按钮' })
+           }
+           const { openInDefaultBrowser } = await import('./magicrew-browser.mjs')
+-          const target = openInDefaultBrowser(`${site.web}/login`, activeBrowserSession)
+-          if (!target) return sendJson(res, 200, { ok: false, message: '本机没找到你的日常浏览器，没法走 Google 交接 —— 换其它登录方式' })
+-          markDefaultBound()
+-          return sendJson(res, 200, { ok: true })
++          // ⚠ 不传 session：handoff 打开的是**另一个**日常 profile 浏览器进程，
++          //   插件自己的临时窗口并不拥有用户默认 profile —— 不能打 defaultProfileBound
++          //   （否则 closeSession 会跳过收尾，留下一个多余 FF 窗口）。
++          const target = openInDefaultBrowser(`${site.web}/login`, null, activeBrowserSession.browserPath)
++          if (!target) return sendJson(res, 200, { ok: false, message: '选定的浏览器不可用，没法走 Google 交接 —— 换其它登录方式' })
++          return sendJson(res, 200, { ok: true, exe: target.exe })
++        }
++        if (pathname === '/api/profile-login') {
++          // ①″：从用户日常浏览器的 profile 只读登录态（Firefox sqlite / Chromium LevelDB）。
++          // 显式点击才读；不打开任何窗口；不依赖 ① 是否开过。
++          const siteHostname = new URL(site.web).hostname
++          let creds = null
++          try { creds = await readCredsFromFirefoxProfile(siteHostname) } catch { /* 下一来源 */ }
++          if (!creds) {
++            try {
++              const { readCredsFromChromiumProfile } = await import('./chromium-profile-creds.mjs')
++              creds = await readCredsFromChromiumProfile(siteHostname)
++            } catch { /* ignore */ }
++          }
++          if (!creds) {
++            return sendJson(res, 200, {
++              ok: false,
++              message: `没在你日常浏览器的 profile 里读到登录态。请确认：① 日常浏览器是 Firefox / Edge / Chrome 之一；② 已经在那个浏览器里登录过 ${site.web}。`,
++            })
++          }
++          const gw = await issueGatewayKey(site, { token: creds.jwt, organizationCode: creds.org })
++          sendJson(res, 200, { ok: true })
++          settle(true, {
++            token: creds.jwt,
++            organizationCode: creds.org,
++            nickname: await resolveNickname(site, { nickname: creds.name, token: creds.jwt, organizationCode: creds.org }),
++            apiKey: gw.apiKey,
++            refreshToken: gw.refreshToken,
++            apiKeyExpiresAt: gw.apiKeyExpiresAt,
++            refreshTokenExpiresAt: gw.refreshTokenExpiresAt,
++          })
++          return
+         }
+         sendJson(res, 404, { ok: false, message: 'not found' })
+       } catch (error) {
+diff --git a/src/proc-cleanup.mjs b/src/proc-cleanup.mjs
+new file mode 100644
+index 0000000..96b0943
+--- /dev/null
++++ b/src/proc-cleanup.mjs
+@@ -0,0 +1,91 @@
++// 浏览器进程收尾（Windows 专用加固）：**先优雅关闭，杀之前校验 PID 归属**。
++//
++// ═══ 为什么单独抽出来（2026-12-04 真机事故）════════════════════════════
++// 用户点登录后自己的 Firefox 崩了（6 个 content 进程，断言
++// MOZ_RELEASE_ASSERT(NS_IsMainThread())，.extra 记着豆包/TextInputHost 是
++// a11y 客户端）。两条怀疑通道都在这里堵死：
++//
++// ① **PID 复用误杀**：spawn 得到的 launcher 可能早已退出，Windows 会复用 pid；
++//    直接 `taskkill /PID <pid> /T /F` 会把复用该 pid 的无辜进程（可能正是用户
++//    日常的浏览器）整棵树强杀。
++//    ⇒ 杀之前必须查该 pid 的**命令行是否仍带本实例的 profile 路径**；
++//      查不到、查询失败、命令行不匹配 → **不按 pid 杀**（fail-safe）。
++//
++// ② **强杀破坏 a11y 层**：浏览器窗口还开着时被 /F 强杀，Windows a11y 客户端
++//    （豆包 / 输入法 TextInputHost）在共享的 XPCOM 通道上释放引用 → 浏览器
++//    断言崩溃。⇒ closeSession 一律先发标准关闭命令（CDP Browser.close /
++//    BiDi browser.close），等进程自己退，只有超时才落到校验过的强杀。
++//
++// ⚠ 本模块只在 Windows 上做进程查询；其它平台用 process.kill。
++
++import { spawn } from 'node:child_process'
++
++const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
++
++/** 该 pid 现在是否仍属于本实例（命令行带本实例 profile 路径）。失败一律 false。 */
++export async function pidOwnsProfile(pid, profileDir, imageName = 'firefox.exe') {
++  if (!pid || !profileDir || process.platform !== 'win32') return false
++  const d = String(profileDir).replace(/'/g, "''")
++  const ps = `$p=Get-CimInstance Win32_Process -Filter 'ProcessId=${Number(pid)}';` +
++    `if ($p -and $p.Name -eq '${String(imageName).replace(/'/g, "''")}' -and $p.CommandLine -like ('*' + '${d}' + '*')) { 'OWNED' } else { 'NOT-OWNED' }`
++  return await new Promise((resolve) => {
++    let out = ''
++    try {
++      const k = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps],
++        { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
++      k.stdout?.on('data', (b) => { out += b.toString() })
++      // ⚠ 必须精确比较：上一版用 /OWNED/.test(out)，而 'NOT-OWNED' 也包含 'OWNED'
++      //    → 归属校验恒真 → 等于没防 PID 复用（2026-12-04 验证时它把测试进程自己杀了）。
++      k.on('exit', () => resolve(out.trim() === 'OWNED'))
++      k.on('error', () => resolve(false))
++      setTimeout(() => { try { k.kill() } catch { /* ignore */ } ; resolve(false) }, 8000)
++    } catch { resolve(false) }
++  })
++}
++
++/** 按 profile 路径杀掉该实例的全部进程（含脱树的 contentproc）。 */
++export async function killByProfile(profileDir, imageName = 'firefox.exe') {
++  if (!profileDir || process.platform !== 'win32') return
++  const ps = `$d='${String(profileDir).replace(/'/g, "''")}';` +
++    `Get-CimInstance Win32_Process | Where-Object { $_.Name -eq '${String(imageName).replace(/'/g, "''")}' -and $_.CommandLine -like ('*' + $d + '*') } |` +
++    ` ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`
++  await new Promise((resolve) => {
++    try {
++      const k = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps],
++        { stdio: 'ignore', windowsHide: true })
++      k.on('exit', resolve); k.on('error', resolve); setTimeout(resolve, 8000)
++    } catch { resolve() }
++  })
++}
++
++/**
++ * 杀整棵树。**先校验 pid 归属**（见文件头①），校验不过就只走 profile 路径匹配。
++ * @param {number} pid
++ * @param {string} profileDir
++ * @param {string} imageName 进程映像名（firefox.exe / chrome.exe / msedge.exe …）
++ */
++export async function killTree(pid, profileDir, imageName = 'firefox.exe') {
++  if (pid && process.platform === 'win32') {
++    if (await pidOwnsProfile(pid, profileDir, imageName)) {
++      await new Promise((resolve) => {
++        const k = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
++        k.on('exit', resolve); k.on('error', resolve); setTimeout(resolve, 5000)
++      })
++    }
++  } else if (pid) {
++    try { process.kill(pid, 'SIGKILL') } catch { /* ignore */ }
++  }
++  if (profileDir) await killByProfile(profileDir, imageName)
++}
++
++/** 等进程退出（最多 timeoutMs）。 */
++export async function waitExit(pid, timeoutMs = 5000) {
++  if (!pid) return
++  const deadline = Date.now() + timeoutMs
++  while (Date.now() < deadline) {
++    let alive = true
++    try { process.kill(pid, 0) } catch { alive = false }
++    if (!alive) return
++    await sleep(200)
++  }
++}
+\ No newline at end of file
+diff --git a/tests/browser-registry.test.mjs b/tests/browser-registry.test.mjs
+new file mode 100644
+index 0000000..8baed5e
+--- /dev/null
++++ b/tests/browser-registry.test.mjs
+@@ -0,0 +1,150 @@
++// 浏览器登记表 + Firefox BiDi 通路的契约测试（2026-12-04）。
++//
++// 背景：magicrew 的浏览器登录原来只有「先到先得的第一个 Chromium」，用户装了
++// Firefox 也没有入口。现在载体页列卡片让用户选，Firefox 走 WebDriver BiDi
++// （Firefox 161 起删了 CDP）。
++//
++// ⚠ 本文件**不启动任何浏览器**：BiDi 的真机部分（拉起 FF、读 localStorage）
++//    与 CDP 通路一样不在单测覆盖（见 magicrew-browser.test.mjs 的同款约定）。
++
++import { test } from 'node:test'
++import assert from 'node:assert/strict'
++import { existsSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++
++const registry = await import('../src/browser-registry.mjs')
++const bidi = await import('../src/magicrew-bidi.mjs')
++const browser = await import('../src/magicrew-browser.mjs')
++
++test('登记表导出契约完整', () => {
++  for (const fn of ['listBrowserOptions', 'resolveBrowser', 'kindFromName', 'browserSelectOptions']) {
++    assert.equal(typeof registry[fn], 'function', `缺 ${fn}`)
++  }
++})
++
++test('BiDi 模块导出契约完整（且不与 CDP 通路重名）', () => {
++  for (const fn of ['findFirefox', 'launchFirefoxBrowser', 'waitForCreds', 'closeSession', 'newProfileDir', 'sweepProfiles']) {
++    assert.equal(typeof bidi[fn], 'function', `缺 ${fn}`)
++  }
++  // ⚠ 两条通路的导出名不许撞：magicrew.mjs 从 magicrew-browser.mjs 一次 import 三个函数，
++  //    若 BiDi 也导出同名 launchLoginBrowser，import 就会取错那个。
++  assert.equal(typeof browser.launchLoginBrowser, 'function', 'CDP 通路应有 launchLoginBrowser')
++  assert.equal(typeof browser.launchBrowser, 'function', '应有分派入口 launchBrowser')
++})
++
++test('kindFromName：Firefox 系走 bidi，其余走 chromium', () => {
++  assert.equal(registry.kindFromName('firefox.exe'), 'bidi')
++  assert.equal(registry.kindFromName('Firefox'), 'bidi')
++  assert.equal(registry.kindFromName('waterfox'), 'bidi')
++  assert.equal(registry.kindFromName('msedge.exe'), 'chromium')
++  assert.equal(registry.kindFromName('chrome.exe'), 'chromium')
++  assert.equal(registry.kindFromName('brave.exe'), 'chromium')
++})
++
++test('listBrowserOptions 列全部候选（含未安装），带 installed 标记', () => {
++  const list = registry.listBrowserOptions()
++  assert.ok(Array.isArray(list))
++  const ids = list.map((b) => b.id)
++  // 用户 12-04 定：CDP 栏 Chrome/Brave/Edge/Chromium + BiDi 栏 Firefox/Chrome-bidi 全列
++  for (const id of ['chrome', 'brave', 'edge', 'chromium', 'firefox', 'chrome-bidi']) {
++    assert.ok(ids.includes(id), `缺候选 ${id}`)
++  }
++  for (const b of list) {
++    assert.equal(typeof b.path, 'string')
++    assert.equal(typeof b.label, 'string')
++    assert.ok(b.kind === 'chromium' || b.kind === 'bidi', `kind 非法：${b.kind}`)
++    assert.equal(typeof b.installed, 'boolean', `installed 应是布尔：${b.id}`)
++    if (b.installed) assert.equal(existsSync(b.path), true, `标了已安装却不存在：${b.path}`)
++  }
++  // 未安装的 path 是空串（不能给调用方一个不存在的路径去 spawn）
++  for (const b of list) {
++    if (!b.installed) assert.equal(b.path, '', `未安装的 ${b.id} path 应为空串，实际：${b.path}`)
++  }
++  // chrome 与 chrome-bidi 共用同一个 exe（BiDi 栏复用 Chrome 本体），这一种重复是设计
++  const paths = list.map((b) => b.path).filter(Boolean)
++  const dupes = paths.filter((p, i) => paths.indexOf(p) !== i)
++  const chromePath = list.find((b) => b.id === 'chrome').path
++  if (chromePath) {
++    assert.deepEqual([...new Set(dupes)], [chromePath],
++      `只允许 chrome/chrome-bidi 共用路径，实际重复：${dupes.join(', ')}`)
++  } else {
++    assert.deepEqual(dupes, [], 'Chrome 未安装时不该有路径重复')
++  }
++})
++
++test('listBrowserOptions：CDP/BiDi 分栏各自齐全', () => {
++  const list = registry.listBrowserOptions()
++  const cdp = list.filter((b) => b.kind === 'chromium').map((b) => b.id)
++  const bidi = list.filter((b) => b.kind === 'bidi').map((b) => b.id)
++  assert.deepEqual(cdp, ['chrome', 'brave', 'edge', 'chromium'])
++  assert.deepEqual(bidi, ['firefox', 'chrome-bidi'])
++  const cb = list.find((b) => b.id === 'chrome-bidi')
++  assert.equal(cb.adapter, 'cdp-bidi', 'Chrome-bidi 应带 cdp-bidi 适配器标记')
++})
++
++test('resolveBrowser：显式路径存在 → 原样返回；不存在 → null（不静默回退）', () => {
++  const dir = mkdirSync(join(tmpdir(), `dsh-hub-br2-${process.pid}-${Date.now()}`), { recursive: true })
++  const fake = join(dir, 'myfirefox.exe')
++  writeFileSync(fake, 'MZ')
++  try {
++    const got = registry.resolveBrowser(fake)
++    assert.equal(got.path, fake)
++    assert.equal(got.kind, 'bidi', '名字含 firefox → bidi')
++    // ⚠ 关键行为：用户点了某个浏览器但路径不存在 → 报错，不偷偷换成别的浏览器
++    assert.equal(registry.resolveBrowser(join(dir, 'nope.exe')), null)
++  } finally {
++    rmSync(dir, { recursive: true, force: true })
++  }
++})
++
++test('resolveBrowser：不传路径 → 取第一个已安装的候选', () => {
++  const list = registry.listBrowserOptions()
++  const firstInstalled = list.find((b) => b.installed)
++  const got = registry.resolveBrowser(undefined)
++  if (!firstInstalled) {
++    assert.equal(got, null, '一个浏览器都没装时应返回 null')
++  } else {
++    assert.equal(got.path, firstInstalled.path)
++  }
++})
++
++test('BiDi 的 profile 目录带 magicrew-login- 前缀（sweep 认得）', () => {
++  const d = bidi.newProfileDir()
++  assert.ok(existsSync(d), '目录应被创建')
++  assert.match(d.split(/[\\/]/).pop(), /^magicrew-login-/)
++  rmSync(d, { recursive: true, force: true })
++})
++
++test('findBrowser 仍只认 Chromium 系（老调用不能被 Firefox 污染）', () => {
++  const exe = browser.findBrowser()
++  assert.ok(exe === null || typeof exe === 'string')
++  if (exe && process.platform === 'win32') {
++    assert.doesNotMatch(exe, /firefox/i, 'findBrowser 是 CDP 通路入口，不该返回 Firefox')
++  }
++})
++
++test('载体页渲染：CDP/BiDi 分栏 + 全量按钮 + 置灰 + NetworkError 提示', async () => {
++  // 载体页 HTML 由 magicrew.mjs 内部渲染；这里从源码层断言契约（不拉真登录页）
++  const src = await import('node:fs').then((fs) => fs.readFileSync(new URL('../src/magicrew.mjs', import.meta.url), 'utf8'))
++  assert.match(src, /browserSelectOptions/, '载体页应从登记表取候选')
++  assert.match(src, /data-id=/, '每个候选应渲染成带 data-id 的按钮')
++  assert.match(src, /class="big br\$\{b\.installed \? '' : ' off'\}"/, '未安装的按钮应带 off 置灰类')
++  assert.match(src, /未安装/, '置灰按钮应标「未安装」')
++  assert.match(src, /CDP 浏览器/, '应有 CDP 分栏')
++  assert.match(src, /BiDi 浏览器/, '应有 BiDi 分栏')
++  assert.match(src, /custom-exe/, '应提供自定义路径输入')
++  assert.match(src, /NetworkError/, 'fetch 失败应给出明确提示（旧页面/服务已退出）')
++  assert.match(src, /exePath: which/, '应把选中的浏览器 id 发给后端')
++})
++
++test('登录凭据读取兼容新旧两套 localStorage key（2026-12-07 letsmagic 换 Lighthouse 前端）', async () => {
++  const fs = await import('node:fs')
++  for (const rel of ['../src/magicrew-browser.mjs', '../src/magicrew-bidi.mjs']) {
++    const src = fs.readFileSync(new URL(rel, import.meta.url), 'utf8')
++    assert.match(src, /MAGIC:user:authorization/, `${rel}: 应保留旧 key`)
++    assert.match(src, /user:authorization/, `${rel}: 应支持新 key`)
++    assert.match(src, /MAGIC:user:organizationCode/, `${rel}: 应保留旧组织码 key`)
++    assert.match(src, /user:organizationCode/, `${rel}: 应支持新组织码 key`)
++  }
++})
+diff --git a/tests/chromium-profile-creds.test.mjs b/tests/chromium-profile-creds.test.mjs
+new file mode 100644
+index 0000000..3b50ba8
+--- /dev/null
++++ b/tests/chromium-profile-creds.test.mjs
+@@ -0,0 +1,22 @@
++// chromium-profile-creds：从 Edge/Chrome/Brave/Chromium 的 LevelDB 读登录态。
++// 本测试不依赖真实登录数据：验证导出/枚举/无数据返回 null。
++
++import { test } from 'node:test'
++import assert from 'node:assert/strict'
++
++const mod = await import('../src/chromium-profile-creds.mjs')
++
++test('导出契约完整', () => {
++  assert.equal(typeof mod.listChromiumLevelDbDirs, 'function')
++  assert.equal(typeof mod.readCredsFromChromiumProfile, 'function')
++})
++
++test('listChromiumLevelDbDirs 返回数组（不抛）', () => {
++  const list = mod.listChromiumLevelDbDirs()
++  assert.ok(Array.isArray(list))
++  for (const d of list) assert.equal(typeof d, 'string')
++})
++
++test('readCredsFromChromiumProfile：无该站点数据 → null', async () => {
++  assert.equal(await mod.readCredsFromChromiumProfile('no-such-site.invalid'), null)
++})
+\ No newline at end of file
+diff --git a/tests/firefox-profile-creds.test.mjs b/tests/firefox-profile-creds.test.mjs
+new file mode 100644
+index 0000000..704c3bb
+--- /dev/null
++++ b/tests/firefox-profile-creds.test.mjs
+@@ -0,0 +1,67 @@
++// firefox-profile-creds：从用户日常 Firefox profile 的 localStorage 读凭据。
++// 只在 handoff（①′ 用选定浏览器登录）时启用；本测试用假 profile，不碰真实用户数据。
++
++import { test } from 'node:test'
++import assert from 'node:assert/strict'
++import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { DatabaseSync } from 'node:sqlite'
++
++const mod = await import('../src/firefox-profile-creds.mjs')
++
++test('导出契约完整', () => {
++  assert.equal(typeof mod.listFirefoxProfiles, 'function')
++  assert.equal(typeof mod.readCredsFromFirefoxProfile, 'function')
++})
++
++test('listFirefoxProfiles 返回数组（不抛）', () => {
++  const list = mod.listFirefoxProfiles()
++  assert.ok(Array.isArray(list))
++})
++
++test('readCredsFromFirefoxProfile：不存在的站点 → null', async () => {
++  assert.equal(await mod.readCredsFromFirefoxProfile('no-such-site.invalid'), null)
++})
++
++test('readCredsFromFirefoxProfile：从假 profile 的 localStorage sqlite 读出凭据（新/旧 key 都认）', async () => {
++  const fakeAppData = mkdtempSync(join(tmpdir(), 'ffprof-'))
++  const root = join(fakeAppData, 'Mozilla', 'Firefox')
++  const prof = join(root, 'Profiles', 'test.default')
++  const mkDb = (origin, rows) => {
++    const ls = join(prof, 'storage', 'default', origin, 'ls')
++    mkdirSync(ls, { recursive: true })
++    const db = new DatabaseSync(join(ls, 'data.sqlite'))
++    db.exec('CREATE TABLE data (key TEXT PRIMARY KEY, value BLOB)')
++    const ins = db.prepare('INSERT INTO data (key, value) VALUES (?, ?)')
++    for (const [k, v] of rows) ins.run(k, Buffer.from(v, 'utf8'))
++    db.close()
++  }
++  // 新格式（Lighthouse）：user:authorization，值为 {key,value}
++  mkDb('https+++new.example.com', [
++    ['user:authorization', JSON.stringify({ key: 'authorization', value: 'eyJNEWTEST":jwt' })],
++    ['user:organizationCode', JSON.stringify({ key: 'organizationCode', value: 'ORG-NEW' })],
++    ['user:userInfo', JSON.stringify({ key: 'userInfo', value: { nickname: 'tester' } })],
++  ])
++  // 旧格式：MAGIC:user:*
++  mkDb('https+++old.example.com', [
++    ['MAGIC:user:authorization', 'eyJOLDTEST":jwt'],
++    ['MAGIC:user:organizationCode', 'ORG-OLD'],
++  ])
++
++  const saved = process.env.APPDATA
++  process.env.APPDATA = fakeAppData
++  try {
++    const n = await mod.readCredsFromFirefoxProfile('new.example.com')
++    assert.equal(n?.jwt, 'eyJNEWTEST":jwt')
++    assert.equal(n?.org, 'ORG-NEW')
++    assert.equal(n?.name, 'tester')
++    const o = await mod.readCredsFromFirefoxProfile('old.example.com')
++    assert.equal(o?.jwt, 'eyJOLDTEST":jwt')
++    assert.equal(o?.org, 'ORG-OLD')
++  } finally {
++    if (saved === undefined) delete process.env.APPDATA
++    else process.env.APPDATA = saved
++    rmSync(fakeAppData, { recursive: true, force: true })
++  }
++})
+\ No newline at end of file
+diff --git a/tests/proc-cleanup.test.mjs b/tests/proc-cleanup.test.mjs
+new file mode 100644
+index 0000000..c5b4b8d
+--- /dev/null
++++ b/tests/proc-cleanup.test.mjs
+@@ -0,0 +1,64 @@
++// 浏览器进程收尾（proc-cleanup）的契约测试。
++//
++// 2026-12-04 真机事故的回归网：
++//   · 用户的 Firefox 在插件登录期间崩了 → 收尾改为「优雅关闭优先 + PID 归属校验」；
++//   · PID 归属校验的第一版用 /OWNED/.test(out)，而 PowerShell 的否定输出是
++//     'NOT-OWNED'（包含子串 'OWNED'）→ 校验恒真 → 等于没防 PID 复用，验证时
++//     把测试进程自己杀了。这里锁死精确比较语义。
++//
++// ⚠ 本文件不真杀任何进程：只测校验函数的判定与无害 no-op。
++
++import { test } from 'node:test'
++import assert from 'node:assert/strict'
++import { spawn } from 'node:child_process'
++
++const { pidOwnsProfile, killByProfile, killTree, waitExit } = await import('../src/proc-cleanup.mjs')
++
++test('导出契约完整', () => {
++  for (const [name, fn] of Object.entries({ pidOwnsProfile, killByProfile, killTree, waitExit })) {
++    assert.equal(typeof fn, 'function', `缺 ${name}`)
++  }
++})
++
++test('pidOwnsProfile：命令行不含该 profile → false（NOT-OWNED 不能被当成 OWNED）', async () => {
++  if (process.platform !== 'win32') return // 校验只在 Windows 跑
++  const owns = await pidOwnsProfile(process.pid, 'C:\\totally\\fake\\profile-dir')
++  assert.equal(owns, false, '本进程命令行不含该路径，必须判 false')
++})
++
++test('pidOwnsProfile：空 profile / 空 pid → false', async () => {
++  assert.equal(await pidOwnsProfile(process.pid, ''), false)
++  assert.equal(await pidOwnsProfile(0, 'C:\\x'), false)
++  assert.equal(await pidOwnsProfile(undefined, 'C:\\x'), false)
++})
++
++test('pidOwnsProfile：本进程 + 空命令行 → false（fail-safe 不误杀）', async () => {
++  assert.equal(await pidOwnsProfile(process.pid, ' '), false)
++})
++
++test('killByProfile：不存在的 profile → 无害 no-op（不抛）', async () => {
++  await killByProfile('C:\\totally\\fake\\profile-dir')
++  await killByProfile('')
++  assert.ok(true)
++})
++
++test('killTree：pid 不属于该 profile → 只按路径匹配（对陌生 pid 无害）', async () => {
++  // 关键回归：若归属校验回归成「恒真」，这里会 taskkill 掉测试进程自己。
++  // 用一个不可能匹配的 profile 目录 + 本进程 pid：只允许走「不杀」分支。
++  await killTree(process.pid, 'C:\\totally\\fake\\profile-dir', 'node.exe')
++  assert.ok(true, '仍然活着 = 没有误杀')
++})
++
++test('waitExit：进程已退出 → 立刻返回', async () => {
++  const child = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' })
++  await new Promise((r) => child.on('exit', r))
++  const t0 = Date.now()
++  await waitExit(child.pid, 5000)
++  assert.ok(Date.now() - t0 < 1000, '已退出的进程不该再等')
++})
++
++test('waitExit：不存在的 pid → 立刻返回', async () => {
++  const t0 = Date.now()
++  await waitExit(999999, 5000)
++  assert.ok(Date.now() - t0 < 1000)
++})
+\ No newline at end of file
+
+Login with GitHub
