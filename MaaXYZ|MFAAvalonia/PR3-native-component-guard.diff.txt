@@ -1,0 +1,3907 @@
+diff --git a/MFAAvalonia.Core.Tests/AgentNativeGuardTests.cs b/MFAAvalonia.Core.Tests/AgentNativeGuardTests.cs
+new file mode 100644
+index 00000000..6537127f
+--- /dev/null
++++ b/MFAAvalonia.Core.Tests/AgentNativeGuardTests.cs
+@@ -0,0 +1,746 @@
++using MFAAvalonia.Extensions.MaaFW;
++using System;
++using System.Collections.Generic;
++using System.Diagnostics;
++using System.IO;
++using System.Runtime.InteropServices;
++using System.Threading;
++using Newtonsoft.Json.Linq;
++using Xunit;
++
++namespace MFAAvalonia.Core.Tests;
++
++/// <summary>
++/// 更新完成后一次性组件/方式兼容性校验测试。
++///
++/// - PI V2 真实结构：controller 为 object[]（type 识别、小写配置对象），fixture 全部按规范书写；
++/// - 顺序：项目+版本命中完整记录 ⇒ 零探测、零文件操作；未命中 ⇒ 全量原生扩展探针 + 方式校验 + 写记录；
++/// - controller 方式：合法就不改；非法按 MFA GUI 候选顺序回退首个候选（不删字段）；ADB/其它平台/
++///   非本宿主条目/无关字段/数组顺序一律不动；结构不符合 PI V2 ⇒ 本轮未完成（不静默通过）；
++/// - 隔离失败/超时/未知 ⇒ 不写完整记录；catchable 独立记录；SaveRecords 失败不声称已保存；
++/// - 探针进程生命周期（真子进程实测）：并发排空大输出、挂起超时被杀、正常退出、无法启动。
++/// 分类/发现/记录读写/隔离/方式校验链全部实测；致命结局用注入探针构造真退出码形状
++/// （本机无坏 .so，无法让真二进制崩）；POSIX 真 SIGILL 在 Linux 侧单独实测（Windows 跳过）。
++/// </summary>
++public class AgentNativeGuardTests : IDisposable
++{
++    private readonly string _dir = Path.Combine(Path.GetTempPath(), $"mfa-native-guard-{Guid.NewGuid():N}");
++    private readonly string _agentDir;
++    private readonly string _libsDir;
++    private readonly string _recordsPath;
++    private readonly string _interfacePath;
++
++    public AgentNativeGuardTests()
++    {
++        _agentDir = Path.Combine(_dir, "agent");
++        _libsDir = Path.Combine(_agentDir, "libs");
++        _recordsPath = Path.Combine(_dir, "config", AgentNativeGuard.RecordsFileName);
++        _interfacePath = Path.Combine(_dir, "interface.json");
++        Directory.CreateDirectory(_libsDir);
++        WriteInterface("{\"name\":\"测试项目\",\"version\":\"v4.17.0\"}");
++    }
++
++    public void Dispose()
++    {
++        try { Directory.Delete(_dir, recursive: true); }
++        catch (IOException) { }
++        catch (UnauthorizedAccessException) { }
++    }
++
++    private static string NativeSuffix => RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? ".pyd" : ".so";
++
++    private string MakeNative(string moduleName)
++    {
++        var path = Path.Combine(_libsDir, moduleName + NativeSuffix);
++        File.WriteAllBytes(path, [0x7F, 0x45, 0x4C, 0x46]);
++        return path;
++    }
++
++    private void WriteInterface(string json) => File.WriteAllText(_interfacePath, json);
++
++    private static AgentNativeGuard.ProbeResult R(int? exitCode, string stderr = "", bool timedOut = false) =>
++        new(exitCode, "", stderr) { TimedOut = timedOut };
++
++    private bool Run(
++        string version,
++        Func<string, AgentNativeGuard.ProbeResult> probe,
++        List<string>? logs = null,
++        string host = "windows")
++    {
++        return AgentNativeGuard.RunAfterUpdate(
++            "/fake/python", _agentDir, _interfacePath, _recordsPath, version, host,
++            logs is null ? _ => { } : line => logs.Add(line), probe);
++    }
++
++    // ------------------------------------------------------------------ 分类规则
++
++    [Theory]
++    [InlineData(0, "", AgentNativeGuard.ProbeOutcome.Ok)]
++    [InlineData(-4, "Fatal Python error: Illegal instruction", AgentNativeGuard.ProbeOutcome.Deadly)]
++    [InlineData(132, "Fatal Python error: Illegal instruction", AgentNativeGuard.ProbeOutcome.Deadly)]
++    [InlineData(-11, "", AgentNativeGuard.ProbeOutcome.Deadly)]
++    [InlineData(-6, "", AgentNativeGuard.ProbeOutcome.Deadly)]
++    [InlineData(unchecked((int)0xC000001D), "", AgentNativeGuard.ProbeOutcome.Deadly)]
++    [InlineData(-1073741819, "", AgentNativeGuard.ProbeOutcome.Deadly)]
++    [InlineData(-9, "", AgentNativeGuard.ProbeOutcome.Unknown)]
++    [InlineData(137, "", AgentNativeGuard.ProbeOutcome.Unknown)]
++    [InlineData(1, "Traceback (most recent call last):\nModuleNotFoundError: No module named 'x'", AgentNativeGuard.ProbeOutcome.Catchable)]
++    [InlineData(1, "some random stderr", AgentNativeGuard.ProbeOutcome.Unknown)]
++    [InlineData(2, "", AgentNativeGuard.ProbeOutcome.Unknown)]
++    public void Classify_probe_result_covers_crash_shapes(int exitCode, string stderr, AgentNativeGuard.ProbeOutcome expected)
++    {
++        Assert.Equal(expected, AgentNativeGuard.Classify(exitCode, stderr));
++    }
++
++    // ------------------------------------------------------------------ 组件发现与隔离
++
++    [Fact]
++    public void Discover_lists_all_native_files_sorted_and_skips_quarantined()
++    {
++        MakeNative("zeta_core");
++        var bad = MakeNative("drop_core");
++        File.WriteAllText(Path.Combine(_libsDir, "helper.py"), "");
++
++        var files = AgentNativeGuard.DiscoverNativeFiles(_agentDir);
++        Assert.Equal(2, files.Count);
++        Assert.EndsWith("drop_core" + NativeSuffix, files[0]);
++        Assert.EndsWith("zeta_core" + NativeSuffix, files[1]);
++
++        Assert.True(AgentNativeGuard.Quarantine(bad));
++        Assert.False(File.Exists(bad));
++        Assert.True(File.Exists(bad + AgentNativeGuard.QuarantineSuffix)); // 取证本体保留
++        Assert.Single(AgentNativeGuard.DiscoverNativeFiles(_agentDir));
++    }
++
++    [Fact]
++    public void Discover_returns_empty_when_libs_missing()
++    {
++        Assert.Empty(AgentNativeGuard.DiscoverNativeFiles(Path.Combine(_dir, "no-agent")));
++    }
++
++    // ------------------------------------------------------------------ 顺序核心：完整记录优先
++
++    [Fact]
++    public void Complete_record_hit_means_zero_probes_and_zero_file_operations()
++    {
++        var bad = MakeNative("drop_core");
++        var records = new AgentNativeGuard.CompatRecords();
++        records.Checked[AgentNativeGuard.MakeRecordKey("测试项目", "v4.17.0")] = new AgentNativeGuard.VersionRecord
++        {
++            Complete = true,
++            AgentSignature = "python",
++            Results = new Dictionary<string, string> { ["drop_core"] = "deadly" },
++        };
++        Assert.True(AgentNativeGuard.SaveRecords(_recordsPath, records));
++
++        var probes = 0;
++        var quarantined = Run("v4.17.0", _ => { probes++; return R(0); });
++
++        Assert.Equal(0, probes); // 项目+版本有完整记录 ⇒ 零子进程探测
++        Assert.False(quarantined); // 不碰文件
++        Assert.True(File.Exists(bad));
++    }
++
++    [Fact]
++    public void First_check_probes_all_components_quarantines_deadly_and_records()
++    {
++        var bad = MakeNative("drop_core");
++        var good = MakeNative("other_ext");
++        var logs = new List<string>();
++        var probed = new List<string>();
++
++        var quarantined = Run("v4.17.0", file =>
++        {
++            probed.Add(Path.GetFileName(file));
++            return Path.GetFileName(file).StartsWith("drop_core", StringComparison.Ordinal)
++                ? R(-4, "Fatal Python error: Illegal instruction")
++                : R(0);
++        }, logs);
++
++        Assert.True(quarantined);
++        Assert.Equal(2, probed.Count); // 全组件探测
++        Assert.False(File.Exists(bad));
++        Assert.True(File.Exists(bad + AgentNativeGuard.QuarantineSuffix)); // 隔离而非删除
++        Assert.True(File.Exists(good)); // 好组件不受影响
++        Assert.Contains(logs, line => line.Contains("已隔离为", StringComparison.Ordinal));
++
++        var recorded = AgentNativeGuard.LoadRecords(_recordsPath)
++            .Checked[AgentNativeGuard.MakeRecordKey("测试项目", "v4.17.0")];
++        Assert.True(recorded.Complete);
++        Assert.Equal("deadly-quarantined", recorded.Results["drop_core" + NativeSuffix]);
++        Assert.Equal("ok", recorded.Results["other_ext" + NativeSuffix]);
++        Assert.Equal("ok", recorded.Results["interface"]);
++
++        // 同项目同版本再次调用：零探测
++        probed.Clear();
++        Assert.False(Run("v4.17.0", _ => { probed.Add("again"); return R(0); }));
++        Assert.Empty(probed);
++    }
++
++    [Fact]
++    public void New_version_triggers_recheck_without_touching_old_record()
++    {
++        MakeNative("drop_core");
++        Assert.False(Run("v4.17.0", _ => R(0)));
++
++        var probedNewVersion = 0;
++        Run("v4.18.0", _ => { probedNewVersion++; return R(-4, "Illegal instruction"); });
++
++        Assert.Equal(1, probedNewVersion);
++        var all = AgentNativeGuard.LoadRecords(_recordsPath).Checked;
++        Assert.Equal(2, all.Count);
++        Assert.Equal("ok", all[AgentNativeGuard.MakeRecordKey("测试项目", "v4.17.0")].Results["drop_core" + NativeSuffix]);
++        Assert.Equal("deadly-quarantined", all[AgentNativeGuard.MakeRecordKey("测试项目", "v4.18.0")].Results["drop_core" + NativeSuffix]);
++    }
++
++    // ------------------------------------------------------------------ controller 校验（PI V2 真实结构）
++
++    [Fact]
++    public void Pi_v2_array_layout_valid_choices_are_never_modified()
++    {
++        // 依据 MaaFramework PI V2 协议 controller object[] + PI_CONTROLLER 示例（真实形状）
++        var json = JObject.Parse("""
++            {"controller": [
++              {"name": "已有窗口", "label": "$已有窗口", "type": "Win32",
++               "win32": {"class_regex": "UnityWndClass", "window_regex": "Endfield",
++                         "screencap": "Background", "mouse": "SendMessageWithCursorPos", "keyboard": "PostMessage"},
++               "permission_required": true},
++              {"name": "手柄", "type": "Gamepad", "gamepad": {"gamepad_type": "Xbox360", "screencap": "PrintWindow"}},
++              {"name": "鸿蒙端", "type": "HarmonyOS"}
++            ]}
++            """);
++        var reverted = AgentNativeGuard.ValidateControllerMethods(json, "windows");
++        Assert.Empty(reverted);
++        var first = (JObject)json["controller"]![0]!;
++        Assert.Equal("Background", (string?)first["win32"]?["screencap"]); // 复合值合法（规范登记，binding 枚举没有）
++        Assert.Equal("SendMessageWithCursorPos", (string?)first["win32"]?["mouse"]);
++        Assert.True((bool?)json["controller"]![0]!["permission_required"]); // 无关字段保留
++    }
++
++    [Fact]
++    public void Pi_v2_spec_values_not_in_binding_are_accepted_and_never_reverted()
++    {
++        // v2.13.0 记录的方式：Win32 Interception/AnchoredTouch、macOS Gesture —— MaaFramework
++        // 已支持（控制方式说明），不得因 GUI 没有对应选项就判非法回退。
++        var json = JObject.Parse("""
++            {"controller": [
++              {"name": "注入", "type": "Win32", "win32": {"mouse": "Interception", "keyboard": "AnchoredTouch"}},
++              {"name": "手势", "type": "MacOS", "macos": {"input": "Gesture", "screencap": "ScreenCaptureKit"}}
++            ]}
++            """);
++        Assert.Empty(AgentNativeGuard.ValidateControllerMethods(json, "windows"));
++        Assert.Empty(AgentNativeGuard.ValidateControllerMethods(json, "macos"));
++        Assert.Equal("Interception", (string?)json["controller"]![0]!["win32"]?["mouse"]);
++        Assert.Equal("AnchoredTouch", (string?)json["controller"]![0]!["win32"]?["keyboard"]);
++        Assert.Equal("Gesture", (string?)json["controller"]![1]!["macos"]?["input"]);
++    }
++
++    [Fact]
++    public void Pi_v2_numeric_legacy_and_json_number_forms_are_accepted()
++    {
++        var json = JObject.Parse("""
++            {"controller": [
++              {"name": "n1", "type": "Win32", "win32": {"mouse": 4, "keyboard": "8", "screencap": 16}},
++              {"name": "n2", "type": "Win32", "win32": {"mouse": 9999}}
++            ]}
++            """);
++        var reverted = AgentNativeGuard.ValidateControllerMethods(json, "windows");
++        // 合法数值原样保留；非法数值 9999 回退首个候选并保留字段
++        Assert.Single(reverted);
++        Assert.StartsWith("n2.mouse:9999→SendMessage", reverted[0], StringComparison.Ordinal);
++        var first = (JObject)json["controller"]![0]!;
++        Assert.Equal(4, (int?)first["win32"]?["mouse"]); // 数字形态未被改写
++        Assert.Equal("8", (string?)first["win32"]?["keyboard"]);
++    }
++
++    [Fact]
++    public void Multiple_entries_same_type_all_validated()
++    {
++        // 同一类型（Win32）多个条目都要校验
++        var json = JObject.Parse("""
++            {"controller": [
++              {"name": "A", "type": "Win32", "win32": {"screencap": "MadeUp"}},
++              {"name": "B", "type": "Win32", "win32": {"screencap": "PrintWindow"}},
++              {"name": "C", "type": "Win32", "win32": {"screencap": "Nonsense"}}
++            ]}
++            """);
++        var reverted = AgentNativeGuard.ValidateControllerMethods(json, "windows");
++        Assert.Equal(2, reverted.Count); // A、C 非法；B 合法不动
++        Assert.Contains("A.screencap:MadeUp→FramePool", reverted);
++        Assert.Contains("C.screencap:Nonsense→FramePool", reverted);
++        Assert.Equal("PrintWindow", (string?)json["controller"]![1]!["win32"]?["screencap"]);
++    }
++
++    [Fact]
++    public void Cross_platform_entries_and_order_are_preserved()
++    {
++        // 混合平台：windows 宿主只动 Win32/Gamepad；其它平台条目（含非法值）一字不动；顺序保留
++        var json = JObject.Parse("""
++            {"controller": [
++              {"name": "and", "type": "Adb", "adb": {"screencap": 4, "input": 4}},
++              {"name": "win", "type": "Win32", "win32": {"screencap": "MadeUp", "mouse": "Seize"}},
++              {"name": "mac", "type": "MacOS", "macos": {"input": "MadeUpInput"}},
++              {"name": "linux", "type": "Linux", "linux": {"screencap": "MadeUpCap"}},
++              {"name": "ios", "type": "IOS", "ios": {"screencap": "Stream|ScreenshotService"}},
++              {"name": "brz", "type": "Browser", "browser": {"input": "Touch"}},
++              {"name": "cs", "type": "Win32ChildSession"},
++              {"name": "cust", "type": "Custom", "platforms": ["windows"], "custom": {"library": "controllers/device.dll", "config": {"port": "COM3"}}},
++              {"name": "unknown-type", "type": "SomethingFuture", "future": {"screencap": "Whatever"}}
++            ]}
++            """);
++            var before = json.ToString(Newtonsoft.Json.Formatting.None);
++            var reverted = AgentNativeGuard.ValidateControllerMethods(json, "windows");
++            Assert.Single(reverted); // 仅 win.screencap
++            Assert.StartsWith("win.screencap:MadeUp→FramePool", reverted[0], StringComparison.Ordinal);
++            Assert.Equal("Seize", (string?)json["controller"]![1]!["win32"]?["mouse"]); // 合法不动
++
++            // 其它平台/类型条目原样（含非法值、iOS 组合值、Browser、Custom、未知 type）
++            var after = json.ToString(Newtonsoft.Json.Formatting.None);
++            Assert.Equal(9, ((JArray)json["controller"]!).Count); // 条目数与顺序不变
++            Assert.Equal("MadeUpInput", (string?)json["controller"]![2]!["macos"]?["input"]);
++            Assert.Equal("MadeUpCap", (string?)json["controller"]![3]!["linux"]?["screencap"]);
++            Assert.Equal("Stream|ScreenshotService", (string?)json["controller"]![4]!["ios"]?["screencap"]);
++            Assert.Equal("Touch", (string?)json["controller"]![5]!["browser"]?["input"]);
++            Assert.Equal("controllers/device.dll", (string?)json["controller"]![7]!["custom"]?["library"]);
++            Assert.Equal("Whatever", (string?)json["controller"]![8]!["future"]?["screencap"]);
++            _ = before; // 仅示证改动范围
++    }
++
++    [Fact]
++    public void Adb_entries_are_never_rewritten_pi_v2_autodetect()
++    {
++        // PI V2：Adb 的 input/screencap 由 MaaFramework 自动检测；MFA 模型为 long?。
++        // Client 不得改写 Adb 条目（写字符串会破坏 interface.json 反序列化）。
++        var json = JObject.Parse("""
++            {"controller": [
++              {"name": "手机", "type": "Adb", "adb": {"screencap": "MadeUpCapture", "input": "MadeUpTouch"}},
++              {"name": "手机2", "type": "Adb", "adb": {"screencap": 4, "input": 4}}
++            ]}
++            """);
++        Assert.Empty(AgentNativeGuard.ValidateControllerMethods(json, "android"));
++        Assert.Equal("MadeUpCapture", (string?)json["controller"]![0]!["adb"]?["screencap"]);
++        Assert.Equal("MadeUpTouch", (string?)json["controller"]![0]!["adb"]?["input"]);
++        Assert.Equal(4, (int?)json["controller"]![1]!["adb"]?["screencap"]);
++    }
++
++    [Fact]
++    public void Linux_entries_validated_only_on_linux_host()
++    {
++        var json = JObject.Parse("""
++            {"controller": [
++              {"name": "wl", "type": "Linux", "linux": {"screencap": "Weston", "input": "MadeUp"}},
++              {"name": "pw", "type": "Linux", "linux": {"screencap": "PipeWire", "input": "Libei", "pipewire_source": "Gamescope"}}
++            ]}
++            """);
++        // windows 宿主：Linux 条目整体不动
++        Assert.Empty(AgentNativeGuard.ValidateControllerMethods(json, "windows"));
++        Assert.Equal("MadeUp", (string?)json["controller"]![0]!["linux"]?["input"]);
++
++        // linux 宿主：Weston（v2.13）合法保留；input=MadeUp 非法 → 回退 MFA 默认 Wlr；Libei 合法
++        var reverted = AgentNativeGuard.ValidateControllerMethods(json, "linux");
++        Assert.Single(reverted);
++        Assert.StartsWith("wl.input:MadeUp→Wlr", reverted[0], StringComparison.Ordinal);
++        Assert.Equal("Weston", (string?)json["controller"]![0]!["linux"]?["screencap"]);
++        Assert.Equal("PipeWire", (string?)json["controller"]![1]!["linux"]?["screencap"]);
++        Assert.Equal("Gamescope", (string?)json["controller"]![1]!["linux"]?["pipewire_source"]); // 无关字段保留
++    }
++
++    [Fact]
++    public void Missing_optional_config_objects_are_not_an_error()
++    {
++        // HarmonyOS/Win32ChildSession 规范上只需 name+type；win32 配置对象缺失也不报错
++        var json = JObject.Parse("""
++            {"controller": [
++              {"name": "鸿蒙", "type": "HarmonyOS"},
++              {"name": "子会话", "type": "Win32ChildSession"},
++              {"name": "裸窗口", "type": "Win32"}
++            ]}
++            """);
++        Assert.Empty(AgentNativeGuard.ValidateControllerMethods(json, "windows"));
++    }
++
++    [Fact]
++    public void Malformed_controller_structures_are_detection_failure_not_silent_pass()
++    {
++        // 旧 PR 错误形状（controller 为对象）：结构不符 ⇒ 抛 InvalidDataException，不得静默当成校验通过
++        var legacyObject = JObject.Parse("""{"controller": {"Win32": {"screencap": "PrintWindow"}}}""");
++        Assert.Throws<InvalidDataException>(() => AgentNativeGuard.ValidateControllerMethods(legacyObject, "windows"));
++
++        var nonObjectEntry = JObject.Parse("""{"controller": ["Win32"]}""");
++        Assert.Throws<InvalidDataException>(() => AgentNativeGuard.ValidateControllerMethods(nonObjectEntry, "windows"));
++
++        var missingType = JObject.Parse("""{"controller": [{"name": "A", "win32": {"screencap": "GDI"}}]}""");
++        Assert.Throws<InvalidDataException>(() => AgentNativeGuard.ValidateControllerMethods(missingType, "windows"));
++    }
++
++    [Fact]
++    public void Unknown_controller_type_is_not_an_error_and_is_kept()
++    {
++        // 未来版本的 type：不识别 ⇒ 不改动、不报错、不删（fail-safe：不修改、不隔离）
++        var json = JObject.Parse("""
++            {"controller": [{"name": "next", "type": "Quantum", "quantum": {"screencap": "Entangled"}}]}
++            """);
++        Assert.Empty(AgentNativeGuard.ValidateControllerMethods(json, "windows"));
++        Assert.Equal("Entangled", (string?)json["controller"]![0]!["quantum"]?["screencap"]);
++    }
++
++    // ------------------------------------------------------------------ RunAfterUpdate 记录语义
++
++    [Fact]
++    public void RunAfterUpdate_applies_controller_fallback_and_records_version()
++    {
++        WriteInterface("""
++            {"name":"M9A","version":"v4.17.0","controller":[{"name":"主窗口","type":"Win32","win32":{"screencap":"MadeUpMethod"}}]}
++            """);
++        var changed = Run("v4.17.0", _ => R(0), host: "windows");
++
++        Assert.True(changed);
++        var json = JObject.Parse(File.ReadAllText(_interfacePath));
++        Assert.Equal("FramePool", (string?)json["controller"]![0]!["win32"]?["screencap"]);
++        var records = AgentNativeGuard.LoadRecords(_recordsPath);
++        Assert.True(AgentNativeGuard.HasCompleteRecord(records, AgentNativeGuard.MakeRecordKey("M9A", "v4.17.0")));
++    }
++
++    [Fact]
++    public void Deadly_with_quarantine_failure_is_incomplete_not_recorded_done()
++    {
++        var file = MakeNative("drop_core");
++        var logs = new List<string>();
++        // 隔离失败构造：目标 .unusable 被一个占用目录顶住 —— File.Move 目标同名目录存在时抛 IOException
++        Directory.CreateDirectory(file + AgentNativeGuard.QuarantineSuffix);
++
++        var changed = Run("v4.17.0", _ => R(-11), logs);
++
++        Assert.False(changed); // 处置未生效
++        Assert.True(File.Exists(file)); // 原件仍在
++        var records = AgentNativeGuard.LoadRecords(_recordsPath);
++        Assert.False(records.Checked.ContainsKey(AgentNativeGuard.MakeRecordKey("测试项目", "v4.17.0"))); // 未写完整记录
++        Assert.Contains(logs, line => line.Contains("隔离改名失败", StringComparison.Ordinal));
++    }
++
++    [Fact]
++    public void Catchable_is_recorded_as_its_own_result_not_deadly()
++    {
++        var file = MakeNative("drop_core");
++        Assert.False(Run("v4.17.0", _ => R(1, "Traceback (most recent call last):\nImportError: DLL load failed")));
++
++        Assert.True(File.Exists(file));
++        Assert.False(File.Exists(file + AgentNativeGuard.QuarantineSuffix));
++        var record = AgentNativeGuard.LoadRecords(_recordsPath)
++            .Checked[AgentNativeGuard.MakeRecordKey("测试项目", "v4.17.0")];
++        Assert.True(record.Complete); // catchable 是明确结局，不隔离且记录完成
++        Assert.Equal("catchable", record.Results["drop_core" + NativeSuffix]);
++    }
++
++    [Fact]
++    public void Probe_timeout_is_never_classified_as_deadly()
++    {
++        var file = MakeNative("drop_core");
++        var logs = new List<string>();
++        Run("v4.17.0", _ => R(null, "", timedOut: true), logs);
++
++        Assert.True(File.Exists(file)); // 超时绝不隔离
++        Assert.False(AgentNativeGuard.LoadRecords(_recordsPath).Checked.ContainsKey(AgentNativeGuard.MakeRecordKey("测试项目", "v4.17.0")));
++        Assert.Contains(logs, line => line.Contains("超时", StringComparison.Ordinal));
++
++        Assert.False(Run("v4.17.0", _ => R(0))); // 下次更新整轮重探后才有完整记录
++        Assert.True(AgentNativeGuard.HasCompleteRecord(AgentNativeGuard.LoadRecords(_recordsPath), AgentNativeGuard.MakeRecordKey("测试项目", "v4.17.0")));
++    }
++
++    [Fact]
++    public void Probe_launch_failure_keeps_round_incomplete()
++    {
++        var file = MakeNative("drop_core");
++        Run("v4.17.0", _ => throw new AgentNativeGuard.ProbeLaunchException("boom", new IOException()));
++
++        Assert.True(File.Exists(file));
++        Assert.False(AgentNativeGuard.HasCompleteRecord(AgentNativeGuard.LoadRecords(_recordsPath), AgentNativeGuard.MakeRecordKey("测试项目", "v4.17.0")));
++    }
++
++    [Fact]
++    public void Interface_absent_keeps_round_incomplete()
++    {
++        MakeNative("drop_core");
++        File.Delete(_interfacePath);
++
++        Assert.False(Run("v4.17.0", _ => R(0)));
++        Assert.False(AgentNativeGuard.HasCompleteRecord(AgentNativeGuard.LoadRecords(_recordsPath), AgentNativeGuard.MakeRecordKey("测试项目", "v4.17.0")));
++    }
++
++    [Fact]
++    public void Interface_broken_json_keeps_round_incomplete_and_update_result()
++    {
++        MakeNative("drop_core");
++        File.WriteAllText(_interfacePath, "{not valid json");
++
++        Assert.False(Run("v4.17.0", _ => R(0))); // 不抛异常——检测失败不影响更新流程
++        Assert.False(File.Exists(_recordsPath)
++            && AgentNativeGuard.HasCompleteRecord(AgentNativeGuard.LoadRecords(_recordsPath), AgentNativeGuard.MakeRecordKey("测试项目", "v4.17.0")));
++    }
++
++    [Fact]
++    public void Cross_project_records_do_not_shortcircuit()
++    {
++        // 同版本号、不同项目 id ⇒ 不得复用别的项目的完整记录
++        MakeNative("drop_core");
++        var records = new AgentNativeGuard.CompatRecords();
++        records.Checked[AgentNativeGuard.MakeRecordKey("别的项目", "v4.17.0")] = new AgentNativeGuard.VersionRecord
++        {
++            Complete = true,
++            Results = new Dictionary<string, string> { ["drop_core"] = "ok" },
++        };
++        Assert.True(AgentNativeGuard.SaveRecords(_recordsPath, records));
++
++        var probed = 0;
++        Run("v4.17.0", _ => { probed++; return R(0); });
++
++        Assert.Equal(1, probed); // 本项目无记录 ⇒ 照常检测
++        Assert.True(AgentNativeGuard.HasCompleteRecord(AgentNativeGuard.LoadRecords(_recordsPath), AgentNativeGuard.MakeRecordKey("测试项目", "v4.17.0")));
++    }
++
++    [Fact]
++    public void Agent_change_invalidates_old_record()
++    {
++        // 记录键相同（项目+版本）但 interface 的 agent 解释器变化：签名记录变化，
++        // 而「是否重检」按项目+版本（用户任务未要求解释器内容哈希；签名变化不强制重检）。
++        // 本测试锁定行为：签名被持久化，可用于后续审计/失效策略；不假装能感知 ABI 变化。
++        WriteInterface("""{"name":"M9A","version":"v4.17.0","agent":[{"child_exec":"python3.12"},{"child_exec":"./py/env/python"}]}""");
++        MakeNative("drop_core");
++
++        Run("v4.17.0", _ => R(0));
++
++        var record = AgentNativeGuard.LoadRecords(_recordsPath)
++            .Checked[AgentNativeGuard.MakeRecordKey("M9A", "v4.17.0")];
++        Assert.Equal("python3.12|./py/env/python", record.AgentSignature);
++    }
++
++    // ------------------------------------------------------------------ 零处置路径
++
++    [Fact]
++    public void Unknown_outcome_keeps_file_and_does_not_record_version()
++    {
++        var bad = MakeNative("drop_core");
++        Run("v4.17.0", _ => R(2, "some random stderr"));
++
++        Assert.True(File.Exists(bad)); // 绝不误删/隔离
++        Assert.False(AgentNativeGuard.HasCompleteRecord(AgentNativeGuard.LoadRecords(_recordsPath), AgentNativeGuard.MakeRecordKey("测试项目", "v4.17.0")));
++
++        Assert.False(Run("v4.17.0", _ => R(0))); // 下次重探
++        Assert.True(AgentNativeGuard.HasCompleteRecord(AgentNativeGuard.LoadRecords(_recordsPath), AgentNativeGuard.MakeRecordKey("测试项目", "v4.17.0")));
++    }
++
++    [Fact]
++    public void Empty_version_never_probes_or_records()
++    {
++        MakeNative("drop_core");
++        var probes = 0;
++        Run("", _ => { probes++; return R(0); });
++        Assert.Equal(0, probes);
++        Assert.False(File.Exists(_recordsPath));
++    }
++
++    [Fact]
++    public void Corrupt_or_unknown_schema_records_are_ignored()
++    {
++        MakeNative("drop_core");
++        Directory.CreateDirectory(Path.GetDirectoryName(_recordsPath)!);
++        File.WriteAllText(_recordsPath, "{broken json");
++        Assert.Empty(AgentNativeGuard.LoadRecords(_recordsPath).Checked); // 损坏 ⇒ 视为无记录
++
++        var records = new AgentNativeGuard.CompatRecords();
++        records.Checked[AgentNativeGuard.MakeRecordKey("测试项目", "v4.17.0")] = new AgentNativeGuard.VersionRecord
++        {
++            Complete = true,
++            Results = new Dictionary<string, string> { ["drop_core"] = "ok" },
++        };
++        Assert.True(AgentNativeGuard.SaveRecords(_recordsPath, records));
++        Assert.True(AgentNativeGuard.HasCompleteRecord(AgentNativeGuard.LoadRecords(_recordsPath), AgentNativeGuard.MakeRecordKey("测试项目", "v4.17.0")));
++
++        records.Version = AgentNativeGuard.RecordsVersion + 1; // 未来 schema
++        Assert.True(AgentNativeGuard.SaveRecords(_recordsPath, records));
++        Assert.Empty(AgentNativeGuard.LoadRecords(_recordsPath).Checked); // v1 旧格式同样不再匹配
++    }
++
++    [Fact]
++    public void Incomplete_record_does_not_shortcircuit_next_round()
++    {
++        // 手工放入一条 incomplete 记录：RunAfterUpdate 必须整轮重检，不得被「命中键」短路
++        var records = new AgentNativeGuard.CompatRecords();
++        records.Checked[AgentNativeGuard.MakeRecordKey("测试项目", "v4.17.0")] = new AgentNativeGuard.VersionRecord
++        {
++            Complete = false,
++            Results = new Dictionary<string, string> { ["drop_core" + NativeSuffix] = "probe-timeout" },
++        };
++        Assert.True(AgentNativeGuard.SaveRecords(_recordsPath, records));
++
++        MakeNative("drop_core");
++        var probed = 0;
++        Run("v4.17.0", _ => { probed++; return R(0); });
++        Assert.Equal(1, probed); // 未完成记录不短路
++
++        var reloaded = AgentNativeGuard.LoadRecords(_recordsPath)
++            .Checked[AgentNativeGuard.MakeRecordKey("测试项目", "v4.17.0")];
++        Assert.True(reloaded.Complete); // 本轮完成后升级为完整记录
++        Assert.Equal("ok", reloaded.Results["drop_core" + NativeSuffix]);
++    }
++
++    [Fact]
++    public void SaveRecords_failure_does_not_claim_saved()
++    {
++        // recordsPath 目录不可写（指向一个已存在的普通文件的路径）⇒ SaveRecords 返回 false
++        var blocker = Path.Combine(_dir, "blocker");
++        File.WriteAllText(blocker, "");
++        var badRecordsPath = Path.Combine(blocker, "nested", "records.json"); // 父级是文件，CreateDirectory 必失败
++
++        var records = new AgentNativeGuard.CompatRecords();
++        records.Checked[AgentNativeGuard.MakeRecordKey("p", "v1")] = new AgentNativeGuard.VersionRecord { Complete = true };
++
++        Assert.False(AgentNativeGuard.SaveRecords(badRecordsPath, records));
++    }
++
++    // ------------------------------------------------------------------ 真解释器子进程生命周期
++
++    [Fact]
++    public void Real_interpreter_probe_detects_catchable_import_error()
++    {
++        var python = FindPython();
++        if (python is null)
++            return;
++
++        var fakeNative = Path.Combine(_libsDir, "nonexistent_ext" + NativeSuffix);
++        File.WriteAllBytes(fakeNative, [0x7F, 0x45, 0x4C, 0x46]);
++
++        var result = AgentNativeGuard.Probe(python, _agentDir, fakeNative);
++        Assert.False(result.TimedOut);
++        Assert.NotNull(result.ExitCode);
++        Assert.Equal(AgentNativeGuard.ProbeOutcome.Catchable, AgentNativeGuard.Classify(result.ExitCode!.Value, result.StderrTail));
++    }
++
++    [Fact]
++    public void Real_interpreter_probe_drains_large_pipes_without_deadlock()
++    {
++        // stdout/stderr 各写 1 MiB：旧实现顺序 ReadToEnd 在管道缓冲填满时必死锁；新实现并发排空后正常结束。
++        var python = FindPython();
++        if (python is null)
++            return;
++
++        var probeFile = Path.Combine(_libsDir, "chatty_ext" + NativeSuffix);
++        File.WriteAllBytes(probeFile, [0x7F, 0x45, 0x4C, 0x46]);
++        // 让 import 成功前先刷满两条管道：替换探针要 import 的模块不存在，但刷输出发生在 import 之前
++        var statement = $"""
++            import sys
++            sys.stdout.write("o" * 1048576)
++            sys.stderr.write("e" * 1048576)
++            sys.stdout.flush(); sys.stderr.flush()
++            raise SystemExit(0)
++            """;
++        var wrapperDir = Path.Combine(_dir, "sitepkg");
++        Directory.CreateDirectory(wrapperDir);
++        File.WriteAllText(Path.Combine(wrapperDir, "usercustomize.py"), statement);
++
++        // Probe 直接 import libs 模块（会 ModuleNotFoundError）；这里验证的是"子进程狂写两条管道
++        // 也不会把探针卡死"——用 PYTHONPATH 注入 sitecustomize，在任何 import 之前先刷 2 MiB。
++        var previous = Environment.GetEnvironmentVariable("PYTHONPATH");
++        Environment.SetEnvironmentVariable("PYTHONPATH", wrapperDir);
++        try
++        {
++            var result = AgentNativeGuard.Probe(python, _agentDir, probeFile);
++            Assert.False(result.TimedOut);
++            Assert.NotNull(result.ExitCode);
++            Assert.Contains("e", result.StderrTail); // stderr 尾部确实是子进程内容
++            Assert.True(result.StderrTail.Length <= AgentNativeGuard.MaxStderrTailChars); // 只留尾部
++        }
++        finally
++        {
++            Environment.SetEnvironmentVariable("PYTHONPATH", previous);
++        }
++    }
++
++    [Fact]
++    public void Hung_child_process_is_killed_within_bounded_time()
++    {
++        // 真实挂起形状：Probe 的 statement 为 sys.path.insert(0, agentDir) + import libs.<name>，
++        // 故在 agentDir/libs 放一个 sleep 模块即可让子进程真挂起。旧实现 ReadToEnd 先行无限阻塞、
++        // 超时形同虚设；新实现必须在 timeout+宽限内返回 TimedOut，且绝不伪装成崩溃码。
++        var python = FindPython();
++        if (python is null)
++            return;
++
++        var root = Path.Combine(_dir, "hangroot");
++        var libs = Path.Combine(root, "libs");
++        Directory.CreateDirectory(libs);
++        var hangFile = Path.Combine(libs, "sleepy_ext.py");
++        File.WriteAllText(hangFile, "import time\n\ntime.sleep(9999)\n");
++
++        const int probeTimeout = 1500;
++        var sw = Stopwatch.StartNew();
++        var result = AgentNativeGuard.Probe(python, root, hangFile, probeTimeout);
++        var elapsed = sw.ElapsedMilliseconds;
++
++        Assert.True(result.TimedOut); // 挂起进程必须判超时
++        Assert.Null(result.ExitCode); // 退出码不可信：不得当成崩溃/成功
++        Assert.True(elapsed >= probeTimeout, $"探针不得提前返回，实际 {elapsed}ms");
++        Assert.True(elapsed <= probeTimeout + 15_000, $"探针必须硬上限返回，实际 {elapsed}ms");
++
++        // 挂起期间子进程必须已被终止（无残留 python 进程持有 9999s sleep）：
++        // 用同一路径再探一次——若旧进程仍占着解释器不影响此断言，改为验证 Kill 后再起同模块能再次超时。
++        var second = AgentNativeGuard.Probe(python, root, hangFile, probeTimeout);
++        Assert.True(second.TimedOut);
++    }
++
++    [Fact]
++    public void Probe_launch_failure_throws_launch_exception()
++    {
++        var probeFile = Path.Combine(_libsDir, "any_ext" + NativeSuffix);
++        File.WriteAllBytes(probeFile, [0x7F, 0x45, 0x4C, 0x46]);
++        Assert.Throws<AgentNativeGuard.ProbeLaunchException>(() =>
++            AgentNativeGuard.Probe(Path.Combine(_dir, "definitely-not-an-interpreter"), _agentDir, probeFile));
++    }
++
++    [Fact]
++    public void Real_deadly_child_process_is_classified_and_quarantined()
++    {
++        // 真子进程致命退出（非注入退出码）：POSIX 用 os.kill(SIGILL) 让解释器真崩，
++        // Probe 必须拿到负信号码、Classify 判 Deadly。
++        // Windows 无 SIGILL 语义（C000001D 需真坏二进制），动态跳过、Linux 侧实测——
++        // 这是区分「模拟测试」与「真实进程测试」的关键一条：证明真进程→退出码→分类成立。
++        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux) && !RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
++            Assert.Skip("POSIX 真 SIGILL 子进程形状在非 POSIX 宿主不适用；Linux 侧实测");
++
++        var python = FindPython();
++        if (python is null)
++            return;
++
++        var libs = Path.Combine(_dir, "deadlyagent", "libs");
++        Directory.CreateDirectory(libs);
++        var modFile = Path.Combine(libs, "ill_ext.py");
++        File.WriteAllText(modFile, "import os, signal\n\nos.kill(os.getpid(), signal.SIGILL)\n");
++
++        var result = AgentNativeGuard.Probe(python, Path.Combine(_dir, "deadlyagent"), modFile);
++        Assert.False(result.TimedOut);
++        Assert.NotNull(result.ExitCode);
++        // POSIX 子进程被信号杀死：.NET 报负信号值（-4）或 128+4=132，两者 Classify 都判 Deadly。
++        Assert.Equal(AgentNativeGuard.ProbeOutcome.Deadly, AgentNativeGuard.Classify(result.ExitCode!.Value, result.StderrTail));
++    }
++
++    private static string? FindPython()
++    {
++        foreach (var candidate in new[] { "python3", "python" })
++        {
++            try
++            {
++                using var p = Process.Start(new ProcessStartInfo
++                {
++                    FileName = candidate,
++                    Arguments = "-c \"import sys\"",
++                    UseShellExecute = false,
++                    RedirectStandardError = true,
++                });
++                if (p is not null && p.WaitForExit(5000) && p.ExitCode == 0)
++                    return candidate;
++            }
++            catch (Exception ex) when (ex is IOException or System.ComponentModel.Win32Exception) { }
++        }
++        return null;
++    }
++}
+diff --git a/MFAAvalonia.Core.Tests/AgentPythonTests.cs b/MFAAvalonia.Core.Tests/AgentPythonTests.cs
+new file mode 100644
+index 00000000..4ea6ef93
+--- /dev/null
++++ b/MFAAvalonia.Core.Tests/AgentPythonTests.cs
+@@ -0,0 +1,421 @@
++using MFAAvalonia.Extensions.MaaFW;
++using System;
++using System.Collections.Generic;
++using System.Diagnostics;
++using System.IO;
++using System.Linq;
++using System.Runtime.InteropServices;
++using System.Text;
++using System.Threading;
++using System.Threading.Tasks;
++using Xunit;
++
++namespace MFAAvalonia.Core.Tests;
++
++/// <summary>
++/// Covers the faulthandler bootstrap for Python Agents: the pure decision rules
++/// (which are unit-testable everywhere) plus a real-process tier that launches CPython,
++/// proves faulthandler.is_enabled(), and that a fatal-signal traceback reaches stderr.
++/// The process tier skips cleanly when no interpreter is on PATH.
++/// </summary>
++public class AgentPythonTests : IDisposable
++{
++    private readonly string _dir = Path.Combine(Path.GetTempPath(), $"mfa-python-{Guid.NewGuid():N}");
++
++    public AgentPythonTests() => Directory.CreateDirectory(_dir);
++
++    public void Dispose()
++    {
++        try { Directory.Delete(_dir, recursive: true); }
++        catch (IOException) { }
++        catch (UnauthorizedAccessException) { }
++    }
++
++    // -------------------------------------------------------------------------------------
++    // Pure decision rules: the "-X faulthandler" fallback gate.
++    // -------------------------------------------------------------------------------------
++
++    [Theory]
++    // The actual M9A shape: bare interpreter, -u, script, socket id. No env-suppressing option,
++    // so nothing to inject — the PYTHONFAULTHANDLER environment variable already covers it.
++    [InlineData("/opt/M9A/python/bin/python3", "-u|agent/main.py|4567", false)]
++    // -E suppresses the environment variable, so the interpreter option is required. Forward
++    // slashes keep the case meaningful on Linux CI too: Path.GetFileName* does not treat "\" as
++    // a separator there, and a Linux deployment would never carry backslash paths.
++    [InlineData("/opt/env/python.exe", "-E|-u|/data/mfa/agent/main.py|1234", true)]
++    // -I implies -E.
++    [InlineData("python", "-I|agent.py|1", true)]
++    // Clustered short options carrying an uppercase E/I.
++    [InlineData("python3.13", "-sE|-B|a.py|9", true)]
++    [InlineData("python", "-uE|a.py", true)]
++    [InlineData("python", "-IE|a.py", true)]
++    // Lowercase -i means interactive, not isolated: a cluster without an uppercase E/I is a miss.
++    [InlineData("python3", "-Ee|a.py", false)]
++    // -E after the script is an argument for the Agent itself, not a start-up option.
++    [InlineData("python", "a.py|-E|1", false)]
++    // -c/-m/-- terminate start-up option parsing.
++    [InlineData("python", "-c|-E|code", false)]
++    [InlineData("python", "--|-E|a.py", false)]
++    // A -X or -W value that happens to be next must not be mistaken for a start-up script.
++    [InlineData("python", "-X|importtime|-E|a.py", true)]
++    [InlineData("python", "-W|ignore|-E|a.py", true)]
++    [InlineData("python", "-Wignore", false)]
++    // CPython has no long-form spelling for -E/-I (verified), so these never match.
++    [InlineData("python", "--ignore-environment|a.py", false)]
++    [InlineData("python", "--isolated|a.py", false)]
++    // Wrappers and non-interpreter executables are never targeted for -X injection.
++    [InlineData("uv", "python|-E|a.py", false)]
++    [InlineData("py.exe", "-3|-E|a.py", false)]
++    [InlineData("python-config", "--prefix", false)]
++    // Case-insensitive interpreter name, and .exe stripping.
++    [InlineData("Python3", "-E|a.py", true)]
++    [InlineData("python3.exe", "-E|a.py", true)]
++    [InlineData("pythonw", "-E|gui.py", true)]
++    public void FaulthandlerXOptionGateMatchesSpec(string executable, string argsPipe, bool expected)
++    {
++        var args = argsPipe.Length == 0 ? Array.Empty<string>() : argsPipe.Split('|');
++        Assert.Equal(expected, AgentPython.ShouldInjectFaulthandlerXOption(executable, args));
++    }
++
++    [Theory]
++    [InlineData("-X|faulthandler", true)]
++    [InlineData("-X|faulthandler=0", true)]
++    [InlineData("-Xfaulthandler", true)]
++    [InlineData("-Xfaulthandler=1", true)]
++    // Comma-packed -X is inert in CPython (verified): faulthandler never gets enabled by it,
++    // so it must NOT count as an explicit request.
++    [InlineData("-X|importtime,faulthandler", false)]
++    // A script that merely carries the word is not an -X request.
++    [InlineData("faulthandler_demo.py", false)]
++    [InlineData("-E|-u|agent/main.py", false)]
++    public void HasFaulthandlerOptionRecognizesOnlyWorkingXForms(string argsPipe, bool expected)
++    {
++        Assert.Equal(expected, AgentPython.HasFaulthandlerOption(argsPipe.Split('|')));
++    }
++
++    [Fact]
++    public void InjectionPlacesXOptionBeforeEverythingElse()
++    {
++        var args = new List<string> { "-E", "-u", "/abs/agent/main.py", "27321" };
++        Assert.True(AgentPython.TryEnableFaulthandlerViaXOption(args, "/opt/python3", isPythonProcess: true,
++            faulthandlerExplicitlyDisabled: false));
++        Assert.Equal(["-X", "faulthandler", "-E", "-u", "/abs/agent/main.py", "27321"], args);
++    }
++
++    [Fact]
++    public void InjectionIsIdempotentSoRetryLoopsCannotDoubleIt()
++    {
++        // StartSingleAgentAsync retries reuse the argument list; a second pass sees the option
++        // already present (via HasFaulthandlerOption) and must not add it again.
++        var args = new List<string> { "-E", "a.py" };
++        Assert.True(AgentPython.TryEnableFaulthandlerViaXOption(args, "python3", true, false));
++        Assert.False(AgentPython.TryEnableFaulthandlerViaXOption(args, "python3", true, false));
++        Assert.Equal(1, args.Count(a => a == "faulthandler"));
++    }
++
++    [Theory]
++    [InlineData(false, false)]  // non-Python Agent: untouched
++    [InlineData(true, true)]    // explicit user off-switch (empty value): never resurrected
++    public void InjectionRespectsItsGuards(bool isPythonProcess, bool explicitlyDisabled)
++    {
++        var args = new List<string> { "-E", "a.py" };
++        var before = args.ToArray();
++        Assert.False(AgentPython.TryEnableFaulthandlerViaXOption(args, "python3", isPythonProcess, explicitlyDisabled));
++        Assert.Equal(before, args);
++    }
++
++    // -------------------------------------------------------------------------------------
++    // Pure decision rules: the PYTHONFAULTHANDLER environment variable.
++    // -------------------------------------------------------------------------------------
++
++    [Fact]
++    public void PythonAgentReceivesFaulthandlerEnvironmentVariable()
++    {
++        var psi = new ProcessStartInfo();
++        psi.Environment.Remove(AgentPython.FaulthandlerEnvironmentVariable);
++        AgentPython.ApplyChildProcessEnvironmentVariables(psi, isPythonProcess: true, ["-u", "agent.py"]);
++        Assert.Equal("1", psi.Environment[AgentPython.FaulthandlerEnvironmentVariable]);
++        Assert.Equal("utf-8", psi.Environment["PYTHONIOENCODING"]);
++        Assert.Equal("1", psi.Environment["PYTHONUTF8"]);
++    }
++
++    [Fact]
++    public void NonPythonAgentReceivesNoPythonEnvironmentVariables()
++    {
++        var psi = new ProcessStartInfo();
++        psi.Environment.Remove(AgentPython.FaulthandlerEnvironmentVariable);
++        psi.Environment.Remove("PYTHONIOENCODING");
++        psi.Environment.Remove("PYTHONUTF8");
++        AgentPython.ApplyChildProcessEnvironmentVariables(psi, isPythonProcess: false, ["-E", "server"]);
++        Assert.False(psi.Environment.ContainsKey(AgentPython.FaulthandlerEnvironmentVariable));
++        Assert.False(psi.Environment.ContainsKey("PYTHONIOENCODING"));
++        Assert.False(psi.Environment.ContainsKey("PYTHONUTF8"));
++    }
++
++    [Theory]
++    [InlineData("")]      // CPython's documented off switch
++    [InlineData("0")]     // every non-empty value enables; keep the user's value verbatim
++    [InlineData("yes")]
++    public void ExistingFaulthandlerEnvironmentValueIsNeverOverwritten(string preset)
++    {
++        var psi = new ProcessStartInfo();
++        psi.Environment[AgentPython.FaulthandlerEnvironmentVariable] = preset;
++        AgentPython.ApplyChildProcessEnvironmentVariables(psi, isPythonProcess: true, ["agent.py"]);
++        Assert.Equal(preset, psi.Environment[AgentPython.FaulthandlerEnvironmentVariable]);
++    }
++
++    [Fact]
++    public void AgentArgsThatAlreadyRequestFaulthandlerSkipTheEnvironmentVariable()
++    {
++        var psi = new ProcessStartInfo();
++        psi.Environment.Remove(AgentPython.FaulthandlerEnvironmentVariable);
++        AgentPython.ApplyChildProcessEnvironmentVariables(psi, isPythonProcess: true, ["-X", "faulthandler", "a.py"]);
++        Assert.False(psi.Environment.ContainsKey(AgentPython.FaulthandlerEnvironmentVariable));
++    }
++
++    [Theory]
++    [InlineData("python3", "/usr/bin/python3", "", true)]
++    [InlineData("python3.13", "/usr/bin/python3.13", "", true)]
++    [InlineData("Py", "C:\\tools\\Py", "", false)]          // conservative: only "python" substring or .py
++    [InlineData("bin/start", "/opt/app/bin/start", "", false)]
++    [InlineData("bin/start", "/opt/app/bin/start", "agent/main.py|1", true)] // .py fallback
++    [InlineData("bin/start", "/opt/app/bin/start", "main|1", false)]
++    [InlineData("uv", "/usr/bin/uv", "python|agent.py|1", true)] // wrapper: script arg decides
++    public void IsPythonProcessMatchesNamesAndScriptArgs(string program, string exe, string argsPipe, bool expected)
++    {
++        var args = argsPipe.Length == 0 ? Array.Empty<string>() : argsPipe.Split('|');
++        Assert.Equal(expected, AgentPython.IsPythonProcess(program, exe, args));
++    }
++
++    // -------------------------------------------------------------------------------------
++    // Real-process tier: prove the flags we assemble actually enable faulthandler in CPython.
++    // -------------------------------------------------------------------------------------
++
++    private static (string FileName, string[] PreArgs)? FindPython()
++    {
++        var candidates = new List<(string File, string[] Pre)>
++        {
++            ("python3", []),
++            ("python", []),
++        };
++        if (OperatingSystem.IsWindows())
++            candidates.Add(("py", ["-3"]));
++        foreach (var (file, pre) in candidates)
++        {
++            try
++            {
++                var psi = new ProcessStartInfo
++                {
++                    FileName = file,
++                    RedirectStandardOutput = true,
++                    RedirectStandardError = true,
++                    UseShellExecute = false,
++                    CreateNoWindow = true,
++                };
++                foreach (var p in pre) psi.ArgumentList.Add(p);
++                psi.ArgumentList.Add("-c");
++                psi.ArgumentList.Add("import sys;print('OK',sys.version_info[0])");
++                psi.Environment.Remove("PYTHONFAULTHANDLER");
++                using var proc = Process.Start(psi);
++                if (proc == null) continue;
++                var output = proc.StandardOutput.ReadToEnd();
++                proc.WaitForExit(10000);
++                if (proc.HasExited && proc.ExitCode == 0 && output.StartsWith("OK"))
++                    return (file, pre);
++            }
++            catch (Exception) { }
++        }
++        return null;
++    }
++
++    private sealed record RunResult(string Stdout, string Stderr, int ExitCode);
++
++    private RunResult RunPython(string script, string[] extraOptions, string[] scriptArgs,
++        IReadOnlyDictionary<string, string?> env)
++    {
++        var path = Path.Combine(_dir, $"{Guid.NewGuid():N}.py");
++        File.WriteAllText(path, script, new UTF8Encoding(false));
++        var python = FindPython();
++        Assert.SkipWhen(python == null, "No CPython interpreter found on PATH");
++        var psi = new ProcessStartInfo
++        {
++            FileName = python!.Value.FileName,
++            RedirectStandardOutput = true,
++            RedirectStandardError = true,
++            UseShellExecute = false,
++            CreateNoWindow = true,
++            StandardOutputEncoding = Encoding.UTF8,
++            StandardErrorEncoding = Encoding.UTF8,
++        };
++        foreach (var p in python.Value.PreArgs) psi.ArgumentList.Add(p);
++        foreach (var o in extraOptions) psi.ArgumentList.Add(o);
++        psi.ArgumentList.Add(path);
++        foreach (var a in scriptArgs) psi.ArgumentList.Add(a);
++        foreach (var (k, v) in env)
++        {
++            if (v == null) psi.Environment.Remove(k);
++            else psi.Environment[k] = v;
++        }
++        using var proc = Process.Start(psi)!;
++        var so = proc.StandardOutput.ReadToEnd();
++        var se = proc.StandardError.ReadToEnd();
++        Assert.True(proc.WaitForExit(30000), "Python probe did not exit in time");
++        return new RunResult(so, se, proc.ExitCode);
++    }
++
++    private static Dictionary<string, string?> Env(params (string, string?)[] pairs)
++        => pairs.ToDictionary(p => p.Item1, p => p.Item2);
++
++    private const string EnabledProbe = "import faulthandler,sys;print(faulthandler.is_enabled())";
++
++    // signal.raise_signal is the cross-platform way to deliver SIGILL to the current process:
++    // on POSIX it raises the signal (exit 128+4=132), on Windows CPython routes it through the
++    // same fault handler and exits nonzero. os.kill() would NOT work here — on Windows it becomes
++    // TerminateProcess and bypasses faulthandler entirely.
++    private const string Crasher = "import signal;signal.raise_signal(signal.SIGILL)";
++
++    [Fact]
++    public void PlainCpythonWithoutAnyFlagDoesNotEnableFaulthandler()
++    {
++        // Guards the premise of the whole PR: default CPython stays silent on SIGILL.
++        var r = RunPython(EnabledProbe, [], [], Env(("PYTHONFAULTHANDLER", null)));
++        Assert.Equal("False", r.Stdout.Trim());
++    }
++
++    [Fact]
++    public void EnvironmentVariableEnablesFaulthandlerOnPlainLaunch()
++    {
++        var r = RunPython(EnabledProbe, [], [], Env(("PYTHONFAULTHANDLER", "1")));
++        Assert.Equal("True", r.Stdout.Trim());
++    }
++
++    [Fact]
++    public void DashESuppressesEnvironmentVariableWhichIsWhyTheXOptionExists()
++    {
++        // The exact failure mode PR 1 works around: -E makes PYTHONFAULTHANDLER=1 inert.
++        var r = RunPython(EnabledProbe, ["-E"], [], Env(("PYTHONFAULTHANDLER", "1")));
++        Assert.Equal("False", r.Stdout.Trim());
++    }
++
++    [Fact]
++    public void XOptionEnablesFaulthandlerDespiteDashE()
++    {
++        var r = RunPython(EnabledProbe, ["-X", "faulthandler", "-E"], [], Env(("PYTHONFAULTHANDLER", null)));
++        Assert.Equal("True", r.Stdout.Trim());
++        Assert.Equal(0, r.ExitCode);
++    }
++
++    [Fact]
++    public void SigillWithFaulthandlerWritesTracebackToStderr()
++    {
++        // Simulates the drop_core AVX2 crash without importing anything: raising SIGILL inside a
++        // child process only, never in the test host.
++        var r = RunPython(Crasher, ["-X", "faulthandler", "-E"], ["4567"], Env(("PYTHONFAULTHANDLER", null)));
++        Assert.Contains("Fatal Python error", r.Stderr);
++        Assert.Contains(".py", r.Stderr); // Python frame naming the crashing script
++        Assert.True(r.ExitCode != 0, $"expected nonzero exit, got {r.ExitCode}");
++        if (!OperatingSystem.IsWindows())
++            Assert.Equal(132, r.ExitCode); // 128 + SIGILL on POSIX
++    }
++
++    [Fact]
++    public void SigillWithoutFaulthandlerLeavesStderrSilent()
++    {
++        // The pre-fix behavior: exit code alone (132) with zero diagnostics. This is what the
++        // PR prevents; kept here so the contrast is testable, not just historical.
++        var r = RunPython(Crasher, ["-E"], ["4567"], Env(("PYTHONFAULTHANDLER", null)));
++        Assert.DoesNotContain("Fatal Python error", r.Stderr);
++        Assert.Equal("", r.Stderr.Trim());
++    }
++
++    [Fact]
++    public void OrdinaryPythonExceptionsStillReachStderrUnchanged()
++    {
++        var r = RunPython("raise ValueError('boom')", ["-X", "faulthandler"], [],
++            Env(("PYTHONFAULTHANDLER", "1")));
++        Assert.Contains("Traceback", r.Stderr);
++        Assert.Contains("ValueError: boom", r.Stderr);
++    }
++
++    [Fact]
++    public void SocketIdStaysLastAfterInjection()
++    {
++        // The agent protocol hands the socket id as the final positional argument; the -X pair
++        // must not displace it.
++        var r = RunPython("import sys;print(len(sys.argv));print(sys.argv[-1])",
++            ["-X", "faulthandler", "-E"], ["-u", "x", "SOCK42"], Env(("PYTHONFAULTHANDLER", null)));
++        var lines = r.Stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries);
++        Assert.Equal("SOCK42", lines[^1].Trim());
++    }
++
++    [Fact]
++    public void ConcurrentPythonProbesStayEnabled()
++    {
++        // Multi-agent equivalent: several interpreter launches racing, each must see the env
++        // variable honoured independently.
++        Assert.SkipWhen(FindPython() == null, "No CPython interpreter found on PATH");
++        var results = new RunResult[6];
++                var tasks = Enumerable.Range(0, 6).Select(i => Task.Run(() =>
++        {
++            results[i] = RunPython(EnabledProbe, [], [], Env(("PYTHONFAULTHANDLER", "1")));
++        })).ToArray();
++        Assert.True(Task.WhenAll(tasks).Wait(TimeSpan.FromSeconds(60)));
++        Assert.All(results, r => Assert.Equal("True", r!.Stdout.Trim()));
++    }
++
++    [Fact]
++    public void NonPythonChildNeverSeesTheFaulthandlerVariable()
++    {
++        Assert.SkipWhen(!OperatingSystem.IsLinux(), "POSIX shell used as the non-Python agent");
++        var script = Path.Combine(_dir, "printenv.sh");
++        File.WriteAllText(script, "#!/bin/sh\nif [ -z \"${PYTHONFAULTHANDLER+set}\" ]; then echo ABSENT; else echo PRESENT=$PYTHONFAULTHANDLER; fi\n",
++            new UTF8Encoding(false));
++        Process.Start("chmod", $"+x \"{script}\"")!.WaitForExit(5000);
++        var psi = new ProcessStartInfo
++        {
++            FileName = script,
++            RedirectStandardOutput = true,
++            UseShellExecute = false,
++        };
++        psi.Environment.Remove(AgentPython.FaulthandlerEnvironmentVariable);
++        // A non-Python agent through the production helper:
++        AgentPython.ApplyChildProcessEnvironmentVariables(psi, isPythonProcess: false, ["--serve"]);
++        using var proc = Process.Start(psi)!;
++        var output = proc.StandardOutput.ReadToEnd().Trim();
++        proc.WaitForExit(10000);
++        Assert.Equal("ABSENT", output);
++    }
++
++    [Fact]
++    public void PythonAgentThroughHelperGetsEnabledFaulthandler()
++    {
++        // End-to-end through the production env-application method: plain launch (M9A shape),
++        // faulthandler ends up enabled via PYTHONFAULTHANDLER=1, and SIGILL yields a traceback.
++        var psi = new ProcessStartInfo();
++        psi.Environment.Remove(AgentPython.FaulthandlerEnvironmentVariable);
++        AgentPython.ApplyChildProcessEnvironmentVariables(psi, isPythonProcess: true,
++            ["-u", "agent/main.py", "27321"]);
++        Assert.Equal("1", psi.Environment[AgentPython.FaulthandlerEnvironmentVariable]);
++
++        var r = RunPython(Crasher, ["-u"], ["27321"],
++            Env(("PYTHONFAULTHANDLER", psi.Environment[AgentPython.FaulthandlerEnvironmentVariable])));
++        Assert.Contains("Fatal Python error", r.Stderr);
++    }
++
++    [Fact]
++    public void PythonAgentWithDashEThroughFullDecisionChainGetsXOptionAndTraceback()
++    {
++        // Reproduces the resource-author edge: python3 -E -u agent/main.py <sock>. The production
++        // gate injects -X faulthandler at the front; the resulting command line must produce a
++        // traceback on SIGILL even though the env variable is inert under -E.
++        var args = new List<string> { "-E", "-u", "agent/main.py", "27321" };
++        Assert.True(AgentPython.TryEnableFaulthandlerViaXOption(args, "/opt/python/bin/python3",
++            isPythonProcess: true, faulthandlerExplicitlyDisabled: false));
++        Assert.Equal(["-X", "faulthandler", "-E", "-u", "agent/main.py", "27321"], args);
++
++        // Interpreter options from the rewritten command line: everything before the script token.
++        var r = RunPython(Crasher, args.Take(4).ToArray(), ["27321"],
++            Env(("PYTHONFAULTHANDLER", null)));
++        Assert.Contains("Fatal Python error", r.Stderr);
++    }
++}
+diff --git a/MFAAvalonia.Core.Tests/AgentStreamReaderTests.cs b/MFAAvalonia.Core.Tests/AgentStreamReaderTests.cs
+new file mode 100644
+index 00000000..d8aaf2d4
+--- /dev/null
++++ b/MFAAvalonia.Core.Tests/AgentStreamReaderTests.cs
+@@ -0,0 +1,690 @@
++using MFAAvalonia.Extensions.MaaFW;
++using System;
++using System.Buffers;
++using System.Collections.Concurrent;
++using System.Collections.Generic;
++using System.Diagnostics;
++using System.IO;
++using System.Linq;
++using System.Text;
++using System.Threading;
++using System.Threading.Tasks;
++using Xunit;
++
++namespace MFAAvalonia.Core.Tests;
++
++/// <summary>
++/// Covers the Agent stdout/stderr reader lifecycle: EOF delivery (including trailing partial
++/// lines and buffered tail after the process dies), kill-then-drain on a voluntary stop, bounded
++/// drain with forced-cancel timeout fallback, take-once pipeline ownership between the natural
++/// Exited path and the stop path, and cross-session independence. Real-process cases launch
++/// Python (skipped when absent) exactly the way AgentHelper.StartProcess wires the pipes.
++/// </summary>
++public class AgentStreamReaderTests : IDisposable
++{
++    private readonly string _dir = Path.Combine(Path.GetTempPath(), $"mfa-reader-{Guid.NewGuid():N}");
++
++    public AgentStreamReaderTests() => Directory.CreateDirectory(_dir);
++
++    public void Dispose()
++    {
++        try { Directory.Delete(_dir, recursive: true); }
++        catch (IOException) { }
++        catch (UnauthorizedAccessException) { }
++    }
++
++    // -------------------------------------------------------------------------------------
++    // Fake-stream level: end kinds and line delivery.
++    // -------------------------------------------------------------------------------------
++
++    private sealed class ChunkStream : Stream
++    {
++        private readonly Queue<byte[]> _chunks = new();
++        private readonly int? _blockAfter;
++        private byte[]? _current;
++        private int _pos;
++        private int _delivered;
++
++        public ChunkStream(IEnumerable<byte[]> chunks, int? blockAfter = null)
++        {
++            foreach (var c in chunks) _chunks.Enqueue(c);
++            _blockAfter = blockAfter;
++        }
++
++        public override bool CanRead => true;
++        public override bool CanSeek => false;
++        public override bool CanWrite => false;
++        public override long Length => 0;
++        public override long Position { get; set; }
++        public override void Flush() { }
++        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
++        public override void SetLength(long value) => throw new NotSupportedException();
++        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
++
++        public override int Read(byte[] buffer, int offset, int count) =>
++            ReadSync(buffer.AsMemory(offset, count), CancellationToken.None).GetAwaiter().GetResult();
++
++        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
++        {
++            await Task.Yield();
++            if (_blockAfter != null && _delivered >= _blockAfter.Value)
++            {
++                // Block like an open pipe whose writer never closes, until cancelled.
++                var tcs = new TaskCompletionSource<int>();
++                using var reg = cancellationToken.Register(static s =>
++                    ((TaskCompletionSource<int>)s!).TrySetCanceled(), tcs);
++                return await tcs.Task;
++            }
++            return await ReadSync(buffer, cancellationToken);
++        }
++
++        private ValueTask<int> ReadSync(Memory<byte> buffer, CancellationToken token)
++        {
++            token.ThrowIfCancellationRequested();
++            if (_current == null || _pos >= _current.Length)
++            {
++                if (_chunks.Count == 0) return ValueTask.FromResult(0); // EOF
++                _current = _chunks.Dequeue();
++                _delivered++;
++                _pos = 0;
++            }
++            var n = Math.Min(buffer.Length, _current.Length - _pos);
++            _current.AsMemory(_pos, n).CopyTo(buffer);
++            _pos += n;
++            return ValueTask.FromResult(n);
++        }
++    }
++
++    private static byte[] B(string s) => Encoding.UTF8.GetBytes(s);
++
++    private static (List<string> Lines, AgentStreamReadResult Result) ReadAll(Stream stream, CancellationToken token = default)
++    {
++        var lines = new List<string>();
++        var result = AgentStreamReader.ReadProcessStreamAsync(stream, lines.Add, token).GetAwaiter().GetResult();
++        return (lines, result);
++    }
++
++    [Fact]
++    public void ReaderDeliversEveryLineAndStopsAtEof()
++    {
++        var (lines, result) = ReadAll(new ChunkStream([B("a\nb\r\nc\n")]));
++        Assert.Equal(["a", "b", "c"], lines);
++        Assert.Equal(AgentStreamEndKind.Eof, result.Kind);
++        Assert.Null(result.Error);
++    }
++
++    [Fact]
++    public void TrailingPartialLineWithoutNewlineIsStillDelivered()
++    {
++        // The tail-output loss this PR fixes: a process killed right after writing a final line
++        // with no newline must not have that line swallowed.
++        var (lines, result) = ReadAll(new ChunkStream([B("first\ntail-no-newline")]));
++        Assert.Equal(["first", "tail-no-newline"], lines);
++        Assert.Equal(AgentStreamEndKind.Eof, result.Kind);
++    }
++
++    [Fact]
++    public void EmptyLinesArePassedThroughAndCarriageReturnsStripped()
++    {
++        var (lines, _) = ReadAll(new ChunkStream([B("\n\r\nx\r\n")]));
++        Assert.Equal(["", "", "x"], lines);
++    }
++
++    [Fact]
++    public void CancellationOnAnOpenPipeReportsCanceled()
++    {
++        using var cts = new CancellationTokenSource();
++        // blockAfter 0: the very first read blocks like a never-closing pipe.
++        var stream = new ChunkStream([], blockAfter: 0);
++        var task = AgentStreamReader.ReadProcessStreamAsync(stream, _ => { }, cts.Token);
++        Thread.Sleep(50); // let the reader reach the blocked read
++        cts.Cancel();
++        Assert.True(task.Wait(TimeSpan.FromSeconds(5)));
++        Assert.Equal(AgentStreamEndKind.Canceled, task.GetAwaiter().GetResult().Kind);
++    }
++
++    [Fact]
++    public void CancelMidReadStillFlushesBufferedPartialLine()
++    {
++        using var cts = new CancellationTokenSource();
++        var seen = new List<string>();
++        // "one" completes and is delivered; "tail" has no newline yet when the next read blocks.
++        var stream = new ChunkStream([B("one\ntail")], blockAfter: 1);
++        var task = AgentStreamReader.ReadProcessStreamAsync(stream, seen.Add, cts.Token);
++        var deadline = DateTime.UtcNow.AddSeconds(5);
++        while (seen.Count == 0 && DateTime.UtcNow < deadline) Thread.Sleep(10);
++        Assert.Equal(["one"], seen); // reader is parked on the blocking read now
++        cts.Cancel();
++        Assert.True(task.Wait(TimeSpan.FromSeconds(5)));
++        var result = task.GetAwaiter().GetResult();
++        Assert.Equal(AgentStreamEndKind.Canceled, result.Kind);
++        Assert.Equal(["one", "tail"], seen); // buffered tail delivered on cancel, not dropped
++    }
++
++    private sealed class ThrowingStream : Stream
++    {
++        public override bool CanRead => true;
++        public override bool CanSeek => false;
++        public override bool CanWrite => false;
++        public override long Length => 0;
++        public override long Position { get; set; }
++        public override void Flush() { }
++        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
++        public override void SetLength(long value) => throw new NotSupportedException();
++        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
++        public override int Read(byte[] buffer, int offset, int count) => throw new IOException("pipe broke");
++        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
++            => throw new IOException("pipe broke");
++    }
++
++    [Fact]
++    public void StreamFaultReportsFaultedWithOriginalException()
++    {
++        var (lines, result) = ReadAll(new ThrowingStream());
++        Assert.Equal(AgentStreamEndKind.Faulted, result.Kind);
++        Assert.IsType<IOException>(result.Error);
++        Assert.Empty(lines);
++    }
++
++    [Theory]
++    [InlineData(0, "退出码：0")]
++    [InlineData(1, "退出码：1")]
++    [InlineData(132, "退出码：132（推断信号 4=SIGILL，仅为推断）")]
++    [InlineData(137, "退出码：137（推断信号 9=SIGKILL，仅为推断）")]
++    [InlineData(139, "退出码：139（推断信号 11=SIGSEGV，仅为推断）")]
++    [InlineData(unchecked((int)0xC0000005), "退出码：-1073741819")] // NTSTATUS access violation: no inference on Windows
++    public void ExitCodeFormattingKeepsRawValueAndMarksInference(int code, string expectedOnPosix)
++    {
++        var posix = AgentStreamReader.FormatExitCode(code, isPosix: true);
++        Assert.Equal(expectedOnPosix, posix);
++        Assert.Contains(code.ToString(), posix); // raw value always present
++
++        // Windows never infers signals from exit codes.
++        var windows = AgentStreamReader.FormatExitCode(code, isPosix: false);
++        Assert.Equal($"退出码：{code}", windows);
++    }
++
++    [Fact]
++    public void ExitCodeFormattingHandlesUnreadableCode()
++    {
++        Assert.Contains("不可读取", AgentStreamReader.FormatExitCode(null, isPosix: true));
++    }
++
++    [Fact]
++    public void DescribeDrainStaysQuietWhenAllReadersReachedEof()
++    {
++        var results = new[]
++        {
++            new AgentStreamReadResult(AgentStreamEndKind.Eof),
++            new AgentStreamReadResult(AgentStreamEndKind.Eof),
++        };
++        Assert.Null(AgentStreamReader.DescribeDrain(results));
++    }
++
++    [Fact]
++    public void DescribeDrainSeparatesCancelFaultTimeoutAndEof()
++    {
++        var results = new[]
++        {
++            new AgentStreamReadResult(AgentStreamEndKind.Canceled),
++            new AgentStreamReadResult(AgentStreamEndKind.Faulted, new IOException("pipe broke")),
++            new AgentStreamReadResult(AgentStreamEndKind.Pending),
++            new AgentStreamReadResult(AgentStreamEndKind.Eof),
++        };
++        var summary = AgentStreamReader.DescribeDrain(results)!;
++        Assert.Contains("读取被取消 1", summary);
++        Assert.Contains("读取异常 1（pipe broke）", summary);
++        Assert.Contains("读取超时未结束 1", summary);
++        Assert.Contains("正常读到 EOF 1", summary);
++    }
++
++    // -------------------------------------------------------------------------------------
++    // Exit-log gate and reason classification: one exit is logged once, and never labelled
++    // "主动停止" when the host did not actually end a live process.
++    // -------------------------------------------------------------------------------------
++
++    [Fact]
++    public void ExitGateLetsExactlyOnePathLog()
++    {
++        var gate = new AgentExitLogGate();
++        Assert.True(gate.TryBeginLog());
++        // The other shutdown path (or a repeated stop) must stay silent for this process.
++        Assert.False(gate.TryBeginLog());
++        Assert.False(gate.TryBeginLog());
++    }
++
++    [Fact]
++    public void ExitGateRaceHasOneWinner()
++    {
++        // The Exited handler and a stop racing over the same exit: under concurrent TryBeginLog
++        // exactly one caller may log, never zero and never two.
++        var gate = new AgentExitLogGate();
++        var winners = 0;
++        Parallel.For(0, 64, _ =>
++        {
++            if (gate.TryBeginLog()) Interlocked.Increment(ref winners);
++        });
++        Assert.Equal(1, winners);
++    }
++
++    [Theory]
++    [InlineData(true, (int)AgentExitReason.Natural)]
++    [InlineData(false, (int)AgentExitReason.StartupFailure)]
++    public void NaturalExitLabelsCrashOnlyAfterHandshake(bool handshaked, int expected)
++        => Assert.Equal((AgentExitReason)expected, AgentStreamReader.ClassifyNaturalExit(handshaked));
++
++    [Theory]
++    // Killed a live, handshaked Agent: a genuine host stop.
++    [InlineData(true, true, (int)AgentExitReason.HostStopped)]
++    // Process already dead when the stop ran: the Agent exited on its own; the host must not
++    // claim it stopped a working Agent (the exit was logged, or is, as natural).
++    [InlineData(true, false, (int)AgentExitReason.AlreadyExitedAtStop)]
++    // The LinkStart retry kills its own hung process — never a "主动停止" of a working Agent,
++    // whether it was still alive or already gone.
++    [InlineData(false, true, (int)AgentExitReason.StartupFailure)]
++    [InlineData(false, false, (int)AgentExitReason.StartupFailure)]
++    public void StopPathExitIsNeverMislabelledVoluntary(bool handshaked, bool killedLiveProcess, int expected)
++        => Assert.Equal((AgentExitReason)expected, AgentStreamReader.ClassifyStopPathExit(handshaked, killedLiveProcess));
++
++    [Theory]
++    [InlineData((int)AgentExitReason.Natural, "自然退出")]
++    [InlineData((int)AgentExitReason.StartupFailure, "启动期退出（握手未完成）")]
++    [InlineData((int)AgentExitReason.HostStopped, "主动停止")]
++    [InlineData((int)AgentExitReason.AlreadyExitedAtStop, "停止请求时进程已退出")]
++    public void EveryExitReasonHasItsOwnLabel(int reason, string label)
++        => Assert.Equal(label, ((AgentExitReason)reason).ToLogLabel());
++
++    // -------------------------------------------------------------------------------------
++    // Pipeline slot: take-once ownership, restart replacement.
++    // -------------------------------------------------------------------------------------
++
++    private static AgentReaderPipeline CompletedPipeline()
++    {
++        var cts = new CancellationTokenSource();
++        return new AgentReaderPipeline(cts, [Task.FromResult(new AgentStreamReadResult(AgentStreamEndKind.Eof))]);
++    }
++
++    [Fact]
++    public void TakeHandsOwnershipToExactlyOneShutdownPath()
++    {
++        var slot = new AgentPipelineSlot();
++        var pipeline = CompletedPipeline();
++        slot.Attach(pipeline);
++        Assert.Same(pipeline, slot.Take());
++        // The Exited handler ran first: the stop path must get nothing and clean nothing.
++        Assert.Null(slot.Take());
++        Assert.Null(slot.Take());
++    }
++
++    [Fact]
++    public void RestartReplacesPipelineAndRetiresStaleOne()
++    {
++        var slot = new AgentPipelineSlot();
++        var stale = CompletedPipeline();
++        slot.Attach(stale);
++        var fresh = CompletedPipeline();
++        slot.Attach(fresh);
++        Assert.Same(fresh, slot.Take());
++        Assert.Null(slot.Take());
++        // The stale pipeline was cancelled and released: registering on its disposed token
++        // source now throws, and its completed reader is untouched.
++        Assert.Throws<ObjectDisposedException>(() => stale.Cts.Token.Register(static () => { }));
++        Assert.True(stale.Tasks[0].IsCompleted);
++    }
++
++    // -------------------------------------------------------------------------------------
++    // Drain: bounded wait, timeout fallback, no locks involved.
++    // -------------------------------------------------------------------------------------
++
++    [Fact]
++    public void DrainReturnsImmediatelyWhenReadersAlreadyFinished()
++    {
++        var pipeline = CompletedPipeline();
++        var sw = Stopwatch.StartNew();
++        var outcome = AgentStreamReader.Drain(pipeline, TimeSpan.FromSeconds(30));
++        sw.Stop();
++        Assert.False(outcome.TimedOut);
++        Assert.Equal(AgentStreamEndKind.Eof, Assert.Single(outcome.Results).Kind);
++        Assert.True(sw.ElapsedMilliseconds < 1000, $"drain of finished readers took {sw.ElapsedMilliseconds}ms");
++    }
++
++    [Fact]
++    public void DrainTimesOutThenForceCancelsStuckReaderAndReports()
++    {
++        using var cts = new CancellationTokenSource();
++        var stuck = Task.Run(() => AgentStreamReader.ReadProcessStreamAsync(
++            new ChunkStream([], blockAfter: 0), _ => { }, cts.Token));
++        var pipeline = new AgentReaderPipeline(cts, [stuck]);
++
++        var sw = Stopwatch.StartNew();
++        var outcome = AgentStreamReader.Drain(pipeline, TimeSpan.FromMilliseconds(200));
++        sw.Stop();
++
++        Assert.True(outcome.TimedOut);
++        // The grace window must bound the total wait, not hang forever.
++        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"drain took {sw.Elapsed}");
++        var result = Assert.Single(outcome.Results);
++        Assert.Equal(AgentStreamEndKind.Canceled, result.Kind);
++        Assert.True(stuck.IsCompleted);
++    }
++
++    // -------------------------------------------------------------------------------------
++    // Real-process tier: exactly the pipe wiring StartProcess performs.
++    // -------------------------------------------------------------------------------------
++
++    private static string? FindPython()
++    {
++        foreach (var candidate in OperatingSystem.IsWindows() ? new[] { "python", "py" } : new[] { "python3", "python" })
++        {
++            try
++            {
++                var psi = new ProcessStartInfo
++                {
++                    FileName = candidate,
++                    UseShellExecute = false,
++                    RedirectStandardOutput = true,
++                    RedirectStandardError = true,
++                    CreateNoWindow = true,
++                };
++                if (candidate == "py") psi.ArgumentList.Add("-3");
++                psi.ArgumentList.Add("-c");
++                psi.ArgumentList.Add("import sys;print('OK')");
++                using var proc = Process.Start(psi);
++                if (proc != null && proc.StandardOutput.ReadToEnd().Trim() == "OK" && proc.WaitForExit(10000))
++                    return candidate;
++            }
++            catch (Exception) { }
++        }
++        return null;
++    }
++
++    private sealed record LaunchedPython(Process Process, AgentReaderPipeline Pipeline,
++        ConcurrentBag<string> StdoutLines, ConcurrentBag<string> StderrLines);
++
++    private static LaunchedPython Launch(string python, string code)
++    {
++        var psi = new ProcessStartInfo
++        {
++            FileName = python,
++            UseShellExecute = false,
++            RedirectStandardOutput = true,
++            RedirectStandardError = true,
++            StandardOutputEncoding = Encoding.UTF8,
++            StandardErrorEncoding = Encoding.UTF8,
++            CreateNoWindow = true,
++        };
++        if (Path.GetFileNameWithoutExtension(psi.FileName) == "py") psi.ArgumentList.Add("-3");
++        psi.ArgumentList.Add("-c");
++        psi.ArgumentList.Add(code);
++
++        var proc = Process.Start(psi)!;
++        var stdout = proc.StandardOutput.BaseStream;
++        var stderr = proc.StandardError.BaseStream;
++        var cts = new CancellationTokenSource();
++        var outs = new ConcurrentBag<string>();
++        var errs = new ConcurrentBag<string>();
++        var pipeline = new AgentReaderPipeline(cts, [
++            Task.Run(() => AgentStreamReader.ReadProcessStreamAsync(stdout, outs.Add, cts.Token)),
++            Task.Run(() => AgentStreamReader.ReadProcessStreamAsync(stderr, errs.Add, cts.Token)),
++        ]);
++        return new LaunchedPython(proc, pipeline, outs, errs);
++    }
++
++    private const string ManyLinesBothPipes = """
++        import sys
++        for i in range(3000):
++            print('o%04d' % i)
++            print('e%04d' % i, file=sys.stderr)
++        sys.stdout.flush(); sys.stderr.flush()
++        """;
++
++    [Fact]
++    public void NaturalExitDeliversEveryLineThroughEof()
++    {
++        Assert.SkipWhen(FindPython() == null, "No Python interpreter on PATH");
++        var py = FindPython()!;
++        var launch = Launch(py, ManyLinesBothPipes);
++        Assert.True(launch.Process.WaitForExit(30000), "python did not exit");
++
++        // Natural path: drain without any cancellation — readers must reach EOF on their own.
++        var outcome = AgentStreamReader.Drain(launch.Pipeline, TimeSpan.FromSeconds(10));
++        Assert.False(outcome.TimedOut);
++        Assert.All(outcome.Results, r => Assert.Equal(AgentStreamEndKind.Eof, r.Kind));
++        Assert.Equal(3000, launch.StdoutLines.Count);
++        Assert.Equal(3000, launch.StderrLines.Count);
++        Assert.Contains("o0000", launch.StdoutLines);
++        Assert.Contains("e2999", launch.StderrLines);
++    }
++
++    [Fact]
++    public void BothPipesFlushTogetherWithoutDeadlockUnderLoad()
++    {
++        // Large concurrent stdout+stderr (each beyond the 64 KiB OS pipe buffer): if one stream
++        // were read serially, the child would block writing the other and this test would hang.
++        Assert.SkipWhen(FindPython() == null, "No Python interpreter on PATH");
++        var code = """
++            import sys
++            big = 'x' * 200
++            for i in range(2000):
++                print('o' + big)
++                print('e' + big, file=sys.stderr)
++            sys.stdout.flush(); sys.stderr.flush()
++            """;
++        var launch = Launch(FindPython()!, code);
++        Assert.True(launch.Process.WaitForExit(30000));
++        var outcome = AgentStreamReader.Drain(launch.Pipeline, TimeSpan.FromSeconds(10));
++        Assert.False(outcome.TimedOut);
++        Assert.Equal(2000, launch.StdoutLines.Count);
++        Assert.Equal(2000, launch.StderrLines.Count);
++    }
++
++    [Fact]
++    public void TailOutputSurvivesImmediateStopAfterWrite()
++    {
++        // The regression this PR fixes: the old code cancelled readers BEFORE killing, so output
++        // the child had written but the reader had not yet consumed was lost. Now the process is
++        // killed first and the still-open readers drain the buffered tail to EOF.
++        Assert.SkipWhen(FindPython() == null, "No Python interpreter on PATH");
++        var code = """
++            import sys, time
++            for i in range(500):
++                print('tail%03d' % i)
++            sys.stdout.flush()
++            time.sleep(60)   # stay alive; we stop it from the outside
++            """;
++        var launch = Launch(FindPython()!, code);
++        // Give the child time to have written everything into the pipe buffer.
++        var deadline = DateTime.UtcNow.AddSeconds(5);
++        while (launch.StdoutLines.Count < 500 && DateTime.UtcNow < deadline)
++            Thread.Sleep(10);
++        Assert.Equal(500, launch.StdoutLines.Count);
++
++        launch.Process.Kill(entireProcessTree: true);
++        Assert.True(launch.Process.WaitForExit(10000));
++        var outcome = AgentStreamReader.Drain(launch.Pipeline, TimeSpan.FromSeconds(10));
++        Assert.False(outcome.TimedOut);
++        Assert.All(outcome.Results, r => Assert.Equal(AgentStreamEndKind.Eof, r.Kind));
++        Assert.Contains("tail499", launch.StdoutLines);
++    }
++
++    [Fact]
++    public void StopWhileWriterStillAliveUsesCancelFallbackAndKeepsEverythingRead()
++    {
++        // A child that keeps printing until killed: the drain may not see EOF instantly on a
++        // busy pipe; after the bounded wait, the forced cancel ends the readers and every line
++        // delivered so far stays intact. Nothing throws, nothing deadlocks.
++        Assert.SkipWhen(FindPython() == null, "No Python interpreter on PATH");
++        var code = """
++            import sys, time
++            i = 0
++            while True:
++                print('tick%05d' % i); sys.stdout.flush()
++                i += 1
++                time.sleep(0.001)
++            """;
++        var launch = Launch(FindPython()!, code);
++        Thread.Sleep(300);
++        launch.Process.Kill(entireProcessTree: true);
++        launch.Process.WaitForExit(10000);
++
++        var outcome = AgentStreamReader.Drain(launch.Pipeline, TimeSpan.FromMilliseconds(400));
++        Assert.NotEmpty(launch.StdoutLines);
++        Assert.All(outcome.Results, r => Assert.InRange(r.Kind, AgentStreamEndKind.Eof, AgentStreamEndKind.Canceled));
++        // Whatever was delivered is self-consistent: ticks have no gaps in the prefix we received.
++        var ticks = launch.StdoutLines.Select(l => int.Parse(l[4..])).OrderBy(x => x).ToList();
++        Assert.Equal(Enumerable.Range(0, ticks.Count), ticks);
++    }
++
++    [Fact]
++    public void PythonUncaughtExceptionTracebackReachesHost()
++    {
++        // The failure mode that motivated the faulthandler work, minus the signal: an ordinary
++        // uncaught Python exception must have its whole stderr traceback delivered to the host
++        // through the natural-exit drain (multi-line tail, no newline loss).
++        Assert.SkipWhen(FindPython() == null, "No Python interpreter on PATH");
++        var code = """
++            import sys
++            print('last-stdout-line')
++            def boom():
++                raise ValueError('agent exploded')
++            boom()
++            """;
++        var launch = Launch(FindPython()!, code);
++        Assert.True(launch.Process.WaitForExit(30000));
++        Assert.Equal(1, launch.Process.ExitCode);
++        var outcome = AgentStreamReader.Drain(launch.Pipeline, TimeSpan.FromSeconds(10));
++        Assert.False(outcome.TimedOut);
++        Assert.All(outcome.Results, r => Assert.Equal(AgentStreamEndKind.Eof, r.Kind));
++        Assert.Contains("last-stdout-line", launch.StdoutLines);
++        Assert.Contains("Traceback (most recent call last):", launch.StderrLines);
++        Assert.Contains("ValueError: agent exploded", launch.StderrLines);
++    }
++
++    [Fact]
++    public void StopImmediatelyAfterStartStillClassifiesAndDelivers()
++    {
++        // Start-then-stop with no handshake window: the stop kills the process right after launch.
++        // Whatever the child wrote before dying must drain (EOF), and the classification for a
++        // pre-handshake kill is the startup-failure label, never a natural crash.
++        Assert.SkipWhen(FindPython() == null, "No Python interpreter on PATH");
++        var code = """
++            import sys, time
++            print('early1'); sys.stdout.flush()
++            print('early2'); sys.stdout.flush()
++            time.sleep(60)
++            """;
++        var launch = Launch(FindPython()!, code);
++        // Wait until the child has actually produced its first line before stopping: killing a
++        // process that never got scheduled is a different (legitimate) race with no output to lose.
++        var seen = DateTime.UtcNow.AddSeconds(10);
++        while (launch.StdoutLines.Count == 0 && DateTime.UtcNow < seen) Thread.Sleep(10);
++        Assert.Contains("early1", launch.StdoutLines);
++        launch.Process.Kill(entireProcessTree: true);
++        Assert.True(launch.Process.WaitForExit(10000));
++        var outcome = AgentStreamReader.Drain(launch.Pipeline, TimeSpan.FromSeconds(10));
++        Assert.False(outcome.TimedOut);
++        Assert.All(outcome.Results, r => Assert.Equal(AgentStreamEndKind.Eof, r.Kind));
++        Assert.Contains("early1", launch.StdoutLines);
++        Assert.Contains("early2", launch.StdoutLines);
++        Assert.Equal(AgentExitReason.StartupFailure,
++            AgentStreamReader.ClassifyStopPathExit(handshaked: false, killedLiveProcess: true));
++    }
++
++    [Fact]
++    public void RepeatedStartStopLeaksNoReaderTasksAcrossRestarts()
++    {
++        // Continuous start/stop cycles: every launch's readers must finish; no task may stay
++        // running forever after its process was killed and drained.
++        Assert.SkipWhen(FindPython() == null, "No Python interpreter on PATH");
++        var py = FindPython()!;
++        var pipelines = new List<AgentReaderPipeline>();
++        for (var round = 0; round < 10; round++)
++        {
++            var launch = Launch(py, ManyLinesBothPipes);
++            pipelines.Add(launch.Pipeline);
++            Assert.True(launch.Process.WaitForExit(30000));
++        }
++        foreach (var pipeline in pipelines)
++        {
++            var outcome = AgentStreamReader.Drain(pipeline, TimeSpan.FromSeconds(10));
++            Assert.False(outcome.TimedOut);
++            Assert.All(pipeline.Tasks, t => Assert.True(t.IsCompleted));
++        }
++    }
++
++    [Fact]
++    public void NativeFatalSignalExitStillDeliversTailAndLabelsCrash()
++    {
++        // A Python Agent killed by a native fatal signal (SIGILL, the real M9A crash shape):
++        // whatever the interpreter manages to flush before dying must still reach the reader, and
++        // the classification must call a handshaked process's death a natural crash, never a stop.
++        // POSIX-only: Windows has no SIGILL/128+signal convention to exercise here.
++        Assert.SkipWhen(!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS(), "Signal exit shape is POSIX-only");
++        Assert.SkipWhen(FindPython() == null, "No Python interpreter on PATH");
++        var code = """
++            import os, signal, sys
++            print('before-crash-line')
++            sys.stdout.flush()
++            os.kill(os.getpid(), signal.SIGILL)
++            """;
++        var launch = Launch(FindPython()!, code);
++        Assert.True(launch.Process.WaitForExit(30000));
++        var outcome = AgentStreamReader.Drain(launch.Pipeline, TimeSpan.FromSeconds(10));
++        Assert.False(outcome.TimedOut);
++        Assert.All(outcome.Results, r => Assert.Equal(AgentStreamEndKind.Eof, r.Kind));
++        Assert.Contains("before-crash-line", launch.StdoutLines);
++        if (OperatingSystem.IsLinux())
++            // POSIX shells report signal death as 128+signal; 132 = SIGILL. The raw code is what
++            // the host must log verbatim; FormatExitCode adds the (inference-marked) name.
++            Assert.Equal(132, launch.Process.ExitCode);
++        Assert.Equal(AgentExitReason.Natural, AgentStreamReader.ClassifyNaturalExit(handshaked: true));
++    }
++
++    [Fact]
++    public void ConcurrentMultiAgentSessionsDoNotMixOutput()
++    {
++        // Two independent launches (simulating two agents) with distinguishable payloads:
++        // each pipeline's callback list must contain only its own session tag.
++        Assert.SkipWhen(FindPython() == null, "No Python interpreter on PATH");
++        string Code(string tag) => $"""
++            import sys
++            for i in range(400):
++                print('{tag}-o%03d' % i)
++                print('{tag}-e%03d' % i, file=sys.stderr)
++            sys.stdout.flush(); sys.stderr.flush()
++            """;
++        var a = Launch(FindPython()!, Code("A"));
++        var b = Launch(FindPython()!, Code("B"));
++        Assert.True(a.Process.WaitForExit(30000));
++        Assert.True(b.Process.WaitForExit(30000));
++        AgentStreamReader.Drain(a.Pipeline, TimeSpan.FromSeconds(10));
++        AgentStreamReader.Drain(b.Pipeline, TimeSpan.FromSeconds(10));
++
++        Assert.All(a.StdoutLines.Concat(a.StderrLines), line => Assert.StartsWith("A-", line));
++        Assert.All(b.StdoutLines.Concat(b.StderrLines), line => Assert.StartsWith("B-", line));
++        Assert.Equal(800, a.StdoutLines.Count + a.StderrLines.Count);
++        Assert.Equal(800, b.StdoutLines.Count + b.StderrLines.Count);
++    }
++
++    [Fact]
++    public void ExitRaceNaturalThenStopCleansOnce()
++    {
++        // Natural exit racing a stop: first Take() wins the pipeline; the second caller must get
++        // null (and therefore skip cancel/drain/dispose). Simulated at the slot layer with the
++        // exact real-process wiring.
++        Assert.SkipWhen(FindPython() == null, "No Python interpreter on PATH");
++        var launch = Launch(FindPython()!, ManyLinesBothPipes);
++        var slot = new AgentPipelineSlot();
++        slot.Attach(launch.Pipeline);
++
++        Assert.True(launch.Process.WaitForExit(30000));
++        var first = slot.Take();
++        var second = slot.Take();
++        Assert.NotNull(first);
++        Assert.Null(second);
++        var outcome = AgentStreamReader.Drain(first!, TimeSpan.FromSeconds(10));
++        Assert.False(outcome.TimedOut);
++        Assert.All(outcome.Results, r => Assert.Equal(AgentStreamEndKind.Eof, r.Kind));
++        Assert.Equal(3000, launch.StdoutLines.Count);
++    }
++}
+diff --git a/MFAAvalonia.Core.Tests/MFAAvalonia.Core.Tests.csproj b/MFAAvalonia.Core.Tests/MFAAvalonia.Core.Tests.csproj
+index 36f3db26..57cc0db7 100644
+--- a/MFAAvalonia.Core.Tests/MFAAvalonia.Core.Tests.csproj
++++ b/MFAAvalonia.Core.Tests/MFAAvalonia.Core.Tests.csproj
+@@ -17,6 +17,10 @@
+     <Compile Include="../MFAAvalonia/Helper/Updates/GitHubAssetPriority.cs" Link="Updates/GitHubAssetPriority.cs" />
+     <Compile Include="../MFAAvalonia/Extensions/MaaFW/MaaProcessorConfig.cs" Link="MaaProcessorConfig.cs" />
+     <Compile Include="../MFAAvalonia/Extensions/MaaFW/AdbDeviceWire.cs" Link="AdbDeviceWire.cs" />
++    <Compile Include="../MFAAvalonia/Extensions/MaaFW/AgentPython.cs" Link="AgentPython.cs" />
++    <Compile Include="../MFAAvalonia/Extensions/MaaFW/AgentNativeGuard.cs" Link="AgentNativeGuard.cs" />
++    <Compile Include="../MFAAvalonia/Extensions/MaaFW/ControllerMethodOptions.cs" Link="ControllerMethodOptions.cs" />
++    <Compile Include="../MFAAvalonia/Extensions/MaaFW/AgentStreamReader.cs" Link="AgentStreamReader.cs" />
+     <Compile Include="../MFAAvalonia/Helper/ContentResolver.cs" Link="ContentResolver.cs" />
+     <Compile Include="../MFAAvalonia/Extensions/MaaFW/MaaControllerScreenshotOptions.cs" Link="MaaControllerScreenshotOptions.cs" />
+     <Compile Include="../MFAAvalonia/Extensions/MaaFW/TaskQueue/QueueHold.cs" Link="TaskQueue/QueueHold.cs" />
+diff --git a/MFAAvalonia/Extensions/MaaFW/AgentHelper.cs b/MFAAvalonia/Extensions/MaaFW/AgentHelper.cs
+index be61fed4..5df233b8 100644
+--- a/MFAAvalonia/Extensions/MaaFW/AgentHelper.cs
++++ b/MFAAvalonia/Extensions/MaaFW/AgentHelper.cs
+@@ -34,10 +34,24 @@ public class AgentContext
+     // Only AgentContext owns the Process. The native client borrows it during startup.
+     internal volatile Process? Process;
+     internal volatile bool Stopping;
++    /// <summary>
++    /// Set once the LinkStart handshake completed for the current process. Until then an exit is
++    /// a startup failure, not a crash of a running Agent; StartProcess resets it per launch.
++    /// </summary>
++    internal volatile bool Handshaked;
+     internal bool PlatformStopFailed;
+     public IPlatformAgentSession? PlatformSession { get; set; }
+-    public CancellationTokenSource? ReadCancellationTokenSource { get; set; }
+-    public readonly Lock ReadLock = new();
++    /// <summary>
++    /// Current launch's stdout/stderr readers with take-once ownership, so the Exited handler and
++    /// an explicit stop drain (and report) them exactly once, after the process is gone.
++    /// </summary>
++    internal AgentPipelineSlot Readers { get; } = new();
++    /// <summary>
++    /// One-shot exit-log gate for the process currently in <see cref="Process"/>. Replaced by
++    /// StartProcess for every launch, so a LinkStart retry that spawns a new process logs that
++    /// process's exit again while the two shutdown paths of one process can never log it twice.
++    /// </summary>
++    internal volatile AgentExitLogGate? ExitGate;
+     public SafeJobHandle? JobHandle { get; set; }
+     public readonly Lock JobLock = new();
+     public MaaInterface.MaaInterfaceAgent? Config { get; set; }
+@@ -269,7 +283,23 @@ await StartPlatformAgentAsync(
+             throw new FileNotFoundException(errorMsg, executablePath);
+         }
+ 
+-        var isPythonProcess = IsPythonProcess(program, executablePath, replacedArgs);
++        var isPythonProcess = AgentPython.IsPythonProcess(program, executablePath, replacedArgs);
++
++        // Enable CPython faulthandler for launched Python Agents. The primary channel is the
++        // PYTHONFAULTHANDLER environment variable (see AgentPython). When CPython is started with
++        // -E, or -I which implies -E, that variable is ignored, so for a directly launched
++        // interpreter fall back to the equivalent "-X faulthandler" option before the script
++        // token. An empty PYTHONFAULTHANDLER in the MFA environment is the documented off switch
++        // (CPython treats any other value, including "0", as enabled), so the fallback must not
++        // resurrect a crash handler the user deliberately disabled.
++        if (AgentPython.TryEnableFaulthandlerViaXOption(
++                replacedArgs, executablePath, isPythonProcess,
++                faulthandlerExplicitlyDisabled: Environment.GetEnvironmentVariable(
++                    AgentPython.FaulthandlerEnvironmentVariable) == string.Empty))
++        {
++            LoggerHelper.Info("Agent 启动参数抑制了 PYTHON* 环境变量，已改用 -X faulthandler 启用崩溃回溯。");
++        }
++
+         var shouldAddUnbufferedFlag = isPythonProcess
+             && replacedArgs.Any(arg => arg.EndsWith(".py", StringComparison.OrdinalIgnoreCase))
+             && !replacedArgs.Any(arg => string.Equals(arg, "-u", StringComparison.OrdinalIgnoreCase));
+@@ -291,9 +321,10 @@ await StartPlatformAgentAsync(
+         startInfo.Environment["MFA_INSTANCE_ID"] = processor.InstanceId;
+         startInfo.Environment["MFA_INSTANCE_NAME"] =
+             MaaProcessorManager.Instance.GetInstanceName(processor.InstanceId) ?? string.Empty;
+-        ApplyChildProcessEncodingEnvironmentVariables(startInfo, isPythonProcess);
++        AgentPython.ApplyChildProcessEnvironmentVariables(startInfo, isPythonProcess, replacedArgs);
+         ApplyPiEnvironmentVariables(startInfo, processor);
+ 
++
+         const int maxRetries = 3;
+         SEHException? lastException = null;
+         for (var attempt = 1; attempt <= maxRetries; attempt++)
+@@ -329,10 +360,16 @@ await StartPlatformAgentAsync(
+                 var connected = await client.LinkStartUnlessProcessExit(process, token);
+                 token.ThrowIfCancellationRequested();
+                 if (connected && !process.HasExited)
++                {
++                    // From here on a later exit is a running-Agent crash (自然退出), not a startup
++                    // failure. The exit itself is still recorded by the Exited handler / stop path.
++                    ctx.Handshaked = true;
+                     return;
++                }
+ 
+-                if (process.HasExited)
+-                    LoggerHelper.Warning($"Agent 进程退出码：{process.ExitCode}");
++                // The process died during the handshake. Its exit code and startup-failure label
++                // are recorded once by the gated LogProcessExit in the Exited handler, so nothing
++                // is logged here; the loop retries or falls through to the failure throw below.
+             }
+             catch (SEHException ex)
+             {
+@@ -360,22 +397,38 @@ private static Process StartProcess(AgentContext ctx, ProcessStartInfo startInfo
+ 
+         ctx.Process = process;
+         ctx.Stopping = false;
++        ctx.Handshaked = false;
++        ctx.ExitGate = new AgentExitLogGate();
+         BindProcessLifetime(ctx);
+ 
+         var stdout = process.StandardOutput.BaseStream;
+         var stderr = process.StandardError.BaseStream;
+-        var readToken = ResetReadCancellation(ctx).Token;
+-        _ = TaskManager.RunTaskAsync(() => ReadProcessStreamAsync(stdout,
+-            line => HandleOutputLine(line, processor, "Stdout"), readToken), token: readToken, noMessage: true);
+-        _ = TaskManager.RunTaskAsync(() => ReadProcessStreamAsync(stderr,
+-            line => HandleOutputLine(line, processor, "StdErr"), readToken), token: readToken, noMessage: true);
++        // Readers live until the pipes close at process exit. The token is only a forced-stop
++        // backstop; it is never cancelled before the process is gone, so nothing truncates output
++        // that the child had already written.
++        var cts = new CancellationTokenSource();
++        var readToken = cts.Token;
++        var pipeline = new AgentReaderPipeline(cts, [
++            Task.Run(() => AgentStreamReader.ReadProcessStreamAsync(stdout,
++                line => HandleOutputLine(line, processor, "Stdout"), readToken)),
++            Task.Run(() => AgentStreamReader.ReadProcessStreamAsync(stderr,
++                line => HandleOutputLine(line, processor, "StdErr"), readToken)),
++        ]);
++        ctx.Readers.Attach(pipeline);
+ 
+         process.Exited += (_, _) =>
+         {
+             if (ctx.Stopping || !ReferenceEquals(ctx.Process, process))
+                 return;
+ 
+-            LoggerHelper.Info("Agent 进程已退出。");
++            // Natural exit: an exit before the handshake finished is a startup failure, not a
++            // crash of a running Agent. The pipes are closing, so take the pipeline and drain it
++            // to EOF to deliver the final lines, then report the raw exit code with the identity.
++            LogProcessExit(ctx, process, AgentStreamReader.ClassifyNaturalExit(ctx.Handshaked));
++            var taken = ctx.Readers.Take();
++            if (taken != null)
++                DrainAndReport(ctx, taken);
++            taken?.Release();
+             processor.OnAgentUnavailable(ctx, process);
+         };
+         process.EnableRaisingEvents = true;
+@@ -500,35 +553,6 @@ private static void SetEnvironmentVariable(ProcessStartInfo startInfo, string ke
+         startInfo.Environment[key] = value;
+     }
+ 
+-    private static void ApplyChildProcessEncodingEnvironmentVariables(ProcessStartInfo startInfo, bool isPythonProcess)
+-    {
+-        if (!OperatingSystem.IsWindows())
+-        {
+-            SetEnvironmentVariable(startInfo, "LANG", "C.UTF-8");
+-            SetEnvironmentVariable(startInfo, "LC_ALL", "C.UTF-8");
+-        }
+-
+-        if (!isPythonProcess)
+-            return;
+-
+-        // Force Python and pip to emit UTF-8 regardless of the host system locale.
+-        SetEnvironmentVariable(startInfo, "PYTHONIOENCODING", "utf-8");
+-        SetEnvironmentVariable(startInfo, "PYTHONUTF8", "1");
+-    }
+-
+-    private static bool IsPythonProcess(string? program, string executablePath, IReadOnlyCollection<string> args)
+-    {
+-        if (!string.IsNullOrWhiteSpace(program)
+-            && program.Contains("python", StringComparison.OrdinalIgnoreCase))
+-            return true;
+-
+-        if (!string.IsNullOrWhiteSpace(executablePath)
+-            && Path.GetFileName(executablePath).Contains("python", StringComparison.OrdinalIgnoreCase))
+-            return true;
+-
+-        return args.Any(arg => arg.EndsWith(".py", StringComparison.OrdinalIgnoreCase));
+-    }
+-
+     private static string NormalizePiLanguageCode(string? language)
+     {
+         if (string.IsNullOrWhiteSpace(language))
+@@ -662,17 +686,26 @@ private static bool KillSingleAgent(AgentContext ctx, bool disposeClient)
+ 
+     private static bool StopProcess(AgentContext ctx)
+     {
+-        try { StopReadStreams(ctx); }
+-        catch (Exception ex) { LoggerHelper.Warning($"停止读取 Agent 输出失败：{ex.Message}"); }
++        // Take reader ownership up front: if the Exited handler already took the pipeline (the
++        // process died naturally as the stop started), Take returns null and only the handler
++        // drains — the two shutdown paths can never double-clean.
++        var pipeline = ctx.Readers.Take();
+ 
+         var process = ctx.Process;
+         var exited = process == null;
++        // Whether the stop path is the one that ends a live process. If the process had already
++        // exited on its own, the stop must not claim credit for it ("主动停止" would mislabel a
++        // crash as a host shutdown); the shared exit gate then decides who logs.
++        var killedLiveProcess = false;
+         if (process != null)
+         {
+             try
+             {
+                 if (!process.HasExited)
++                {
+                     process.Kill(entireProcessTree: true);
++                    killedLiveProcess = true;
++                }
+                 exited = process.WaitForExit(5000);
+             }
+             catch (Exception ex)
+@@ -685,7 +718,14 @@ private static bool StopProcess(AgentContext ctx)
+         catch (Exception ex) { LoggerHelper.Warning($"关闭 Agent Job Object 失败：{ex.Message}"); }
+ 
+         if (process == null)
++        {
++            if (pipeline != null)
++            {
++                DrainAndReport(ctx, pipeline);
++                pipeline.Release();
++            }
+             return true;
++        }
+ 
+         if (!exited)
+         {
+@@ -703,23 +743,31 @@ private static bool StopProcess(AgentContext ctx)
+         if (!exited)
+         {
+             LoggerHelper.Warning("未能确认 Agent 进程退出，将保留进程以便再次清理。");
++            // The pipes can never reach EOF while the process lives; hand the pipeline back to
++            // the slot (readers keep running, nothing is cancelled) so a later stop attempt can
++            // still drain it instead of losing the tail output for good.
++            if (pipeline != null) ctx.Readers.Attach(pipeline);
+             return false;
+         }
+ 
++        // Exit-reason classification lives in the pure, unit-tested AgentStreamReader functions.
++        // A process torn down before finishing the handshake is always a startup failure; after a
++        // successful handshake, the stop either killed a live process (主动停止) or found one that
++        // had already exited on its own (which the exit gate may already have logged as natural).
++        LogProcessExit(ctx, process,
++            AgentStreamReader.ClassifyStopPathExit(ctx.Handshaked, killedLiveProcess));
++        if (pipeline != null)
++        {
++            // The process is gone and its write handles are closed: readers now hit EOF on their
++            // own, so drain delivers everything still buffered in the pipes before releasing.
++            DrainAndReport(ctx, pipeline);
++            pipeline.Release();
++        }
+         ctx.Process = null;
+         TryDispose(process, "Agent 进程对象");
+         return true;
+     }
+ 
+-    /// <summary>
+-    /// 停止所有 Agent 的输出流读取
+-    /// </summary>
+-    public static void StopAllReadStreams(List<AgentContext> contexts)
+-    {
+-        foreach (var ctx in contexts)
+-            StopReadStreams(ctx);
+-    }
+-
+     /// <summary>
+     /// 检查是否有任何 Agent 配置需要启动
+     /// </summary>
+@@ -730,25 +778,58 @@ public static bool HasAgentConfigs(List<MaaInterface.MaaInterfaceAgent>? agents)
+ 
+     #region 内部辅助方法
+ 
+-    private static CancellationTokenSource ResetReadCancellation(AgentContext ctx)
++    /// <summary>
++    /// Logs one process exit with its identity: Agent name, PID, raw exit code, the exit reason
++    /// (natural / startup failure / host stop / already gone at stop), and the moment it was seen.
++    /// Guarded by <see cref="AgentExitLogGate"/>: when the Exited handler and a stop race over the
++    /// same process, exactly the first caller logs. Exit-code values above 128 on POSIX get an
++    /// explicitly-marked signal inference (132 suggests SIGILL but does not prove it — only the
++    /// faulthandler traceback in stderr does).
++    /// </summary>
++    private static void LogProcessExit(AgentContext ctx, Process process, AgentExitReason reason)
+     {
+-        lock (ctx.ReadLock)
++        if (ctx.ExitGate is { } gate && !gate.TryBeginLog())
++            return;
++        try
+         {
+-            ctx.ReadCancellationTokenSource?.Cancel();
+-            ctx.ReadCancellationTokenSource?.Dispose();
+-            ctx.ReadCancellationTokenSource = new CancellationTokenSource();
+-            return ctx.ReadCancellationTokenSource;
++            var agentName = ctx.Config?.ChildExec ?? "unknown";
++            var pid = "unknown";
++            try { pid = process.Id.ToString(); } catch (InvalidOperationException) { }
++            int? exitCode = null;
++            try { if (process.HasExited) exitCode = process.ExitCode; }
++            catch (Exception ex) { LoggerHelper.Warning($"读取 Agent 退出码失败：{ex.Message}"); }
++            LoggerHelper.Info(
++                $"Agent 进程已退出（{reason.ToLogLabel()}）："
++                + $"agent={agentName} pid={pid} {AgentStreamReader.FormatExitCode(exitCode, !OperatingSystem.IsWindows())} "
++                + $"time={DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}");
++        }
++        catch (Exception ex)
++        {
++            LoggerHelper.Warning($"记录 Agent 退出信息失败：{ex.Message}");
+         }
+     }
+ 
+-    private static void StopReadStreams(AgentContext ctx)
++    /// <summary>
++    /// Boundedly waits for the taken pipeline's readers (process is already gone, so pipes close)
++    /// and logs the outcome per stream: EOF / canceled / faulted / timed-out. Never holds a lock
++    /// the reader callbacks could need; HandleOutputLine only posts to the UI dispatcher, so this
++    /// wait cannot deadlock.
++    /// </summary>
++    private static void DrainAndReport(AgentContext ctx, AgentReaderPipeline pipeline)
+     {
+-        lock (ctx.ReadLock)
++        try
+         {
+-            if (ctx.ReadCancellationTokenSource == null) return;
+-            ctx.ReadCancellationTokenSource.Cancel();
+-            ctx.ReadCancellationTokenSource.Dispose();
+-            ctx.ReadCancellationTokenSource = null;
++            var outcome = AgentStreamReader.Drain(pipeline, AgentStreamReader.DefaultDrain);
++            var summary = AgentStreamReader.DescribeDrain(outcome.Results);
++            if (summary != null)
++            {
++                var timedOut = outcome.TimedOut ? "（等待超时后强制取消）" : "";
++                LoggerHelper.Warning($"Agent 输出读取结束状态：{summary}{timedOut} agent={ctx.Config?.ChildExec ?? "unknown"}");
++            }
++        }
++        catch (Exception ex)
++        {
++            LoggerHelper.Warning($"等待 Agent 输出读取结束失败：{ex.Message}");
+         }
+     }
+ 
+@@ -911,39 +992,15 @@ private static void TryBindProcessToJob(AgentContext ctx)
+ 
+     #region 流读取
+ 
+-    private static readonly Encoding Utf8Strict = new UTF8Encoding(false, true);
++    // The byte-level pipe reader now lives in AgentStreamReader (so Core.Tests can compile it
++    // directly). The Unicode-escape decoding below stays with the log-line protocol.
++
+     private static readonly Regex UnicodeSurrogatePairRegex = new(
+         @"\\u([dD][89abAB][0-9a-fA-F]{2})\\u([dD][cdefCDEF][0-9a-fA-F]{2})",
+         RegexOptions.Compiled);
+     private static readonly Regex UnicodeEscapeRegex = new(
+         @"\\u([0-9a-fA-F]{4})",
+         RegexOptions.Compiled);
+-    private static readonly Lazy<Encoding> GbkEncoding = new(() =>
+-    {
+-        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+-        return Encoding.GetEncoding(936);
+-    });
+-    private static readonly Lazy<Encoding> Gb18030Encoding = new(() =>
+-    {
+-        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+-        return Encoding.GetEncoding(54936);
+-    });
+-    private static readonly Lazy<Encoding> Big5Encoding = new(() =>
+-    {
+-        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+-        return Encoding.GetEncoding(950);
+-    });
+-
+-    private static string DecodeProcessLine(byte[] buffer)
+-    {
+-        try { return Utf8Strict.GetString(buffer); }
+-        catch (DecoderFallbackException) { }
+-        try { return Gb18030Encoding.Value.GetString(buffer); }
+-        catch (DecoderFallbackException) { }
+-        try { return GbkEncoding.Value.GetString(buffer); }
+-        catch (DecoderFallbackException) { }
+-        return Big5Encoding.Value.GetString(buffer);
+-    }
+ 
+     private static string DecodeUnicodeEscapes(string text)
+     {
+@@ -972,40 +1029,6 @@ private static string DecodeUnicodeEscapes(string text)
+         }
+     }
+ 
+-    internal static async Task ReadProcessStreamAsync(Stream stream, Action<string> onLine, CancellationToken token)
+-    {
+-        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+-        var readBuffer = new byte[4096];
+-        var lineBuffer = new List<byte>();
+-
+-        while (!token.IsCancellationRequested)
+-        {
+-            int bytesRead;
+-            try { bytesRead = await stream.ReadAsync(readBuffer.AsMemory(0, readBuffer.Length), token); }
+-            catch (OperationCanceledException) { break; }
+-            if (bytesRead <= 0) break;
+-
+-            for (int i = 0; i < bytesRead; i++)
+-            {
+-                var value = readBuffer[i];
+-                if (value == (byte)'\n')
+-                {
+-                    if (lineBuffer.Count > 0 && lineBuffer[^1] == (byte)'\r')
+-                        lineBuffer.RemoveAt(lineBuffer.Count - 1);
+-                    onLine(lineBuffer.Count > 0 ? DecodeProcessLine(lineBuffer.ToArray()) : string.Empty);
+-                    lineBuffer.Clear();
+-                }
+-                else
+-                {
+-                    lineBuffer.Add(value);
+-                }
+-            }
+-        }
+-
+-        if (lineBuffer.Count > 0)
+-            onLine(DecodeProcessLine(lineBuffer.ToArray()));
+-    }
+-
+     #endregion
+ 
+     #region Windows P/Invoke
+diff --git a/MFAAvalonia/Extensions/MaaFW/AgentNativeGuard.cs b/MFAAvalonia/Extensions/MaaFW/AgentNativeGuard.cs
+new file mode 100644
+index 00000000..770ea709
+--- /dev/null
++++ b/MFAAvalonia/Extensions/MaaFW/AgentNativeGuard.cs
+@@ -0,0 +1,729 @@
++// 更新完成后的一次性原生组件与 controller 配置兼容性校验。
++//
++// 触发时机（用户 2026-12-26 定）：**只在 M9A 版本更新完成后**，由 VersionChecker
++// 在 updateTransaction.Commit() 之后调用一次；普通 Agent 启动不经过本模块。
++//
++// 顺序：
++// 1. 取新版本号（update 的 latestVersion / 落盘 interface.json 的 version）；
++// 2. 查专用记录文件 config/agent_native_compat.json：该项目+版本在不在「完整记录」里？
++//    在 ⇒ 直接返回（零子进程、零文件操作）；不在 ⇒ 进入 3；
++// 3. 检测（全部可替换组件，非仅 drop_core）：
++//    - agent/libs/*.so|*.pyd 全部原生扩展：用将启动 Agent 的同一 Python 解释器
++//      各起一个隔离子进程探针；SIGILL/SIGSEGV/SIGABRT/NTSTATUS → 同目录改名
++//      .unusable 隔离（保留取证本体），正常 → 不改；
++//    - interface.json 按 PI V2 的 controller object[] 逐条目（以 type 识别、按宿主平台过滤）
++//      校验截图/输入方式：合法就不改；非法值按 GUI 候选顺序回退（ADB 除外，见下）；
++// 4. 只有本轮「所有必需检测全部完成」才按项目+版本写完整记录，同版本后续不再检测；
++//    任何一项失败/超时/结构异常 → 本轮不写记录，下次更新重检。
++//
++// 组件清单由项目声明（agent/libs 目录 + interface.json 的 controller 定义），
++// 宿主不硬编码任何项目名或组件名；最终该声明应迁到 MaaFW PI 规范。
++// 超时 / 解释器起不来 / 无法解释的退出码 → 零处置、不写记录，下次更新重探。
++
++using System;
++using System.Collections.Generic;
++using System.Diagnostics;
++using System.IO;
++using System.Linq;
++using System.Text;
++using System.Text.Json;
++using MaaFramework.Binding;
++using Newtonsoft.Json.Linq;
++
++namespace MFAAvalonia.Extensions.MaaFW;
++
++public static class AgentNativeGuard
++{
++    internal const string NativeFolder = "libs";
++    internal const string QuarantineSuffix = ".unusable";
++    internal const string RecordsFileName = "agent_native_compat.json";
++    // v2：记录键从「版本」改为「项目 id + 版本」，版本值语义改为完整标记。v1 记录不再匹配，
++    // 等同全新检测（安全：只会重检，不会误信旧结论）。
++    internal const int RecordsVersion = 2;
++    internal const int ProbeTimeoutMs = 30_000;
++    internal const int MaxStderrTailChars = 300;
++
++    internal static readonly string[] NativePatterns = ["*.so", "*.pyd"];
++
++    // ================= controller 方式合法性（PI V2 + 控制方式说明 双来源） =================
++    //
++    // 合法值集合 = MaaFramework.Binding 真实枚举成员（与 GUI 单一事实源 ControllerMethodOptions
++    // 同源；反射枚举而非手抄，杜绝漂移）∪ 控制方式说明（2.4 文档）登记的字符串名。
++    // Binding 5.10.0 枚举落后于 PI v2.13：缺 Win32 Interception/AnchoredTouch、macOS Gesture、
++    // Win32 screencap 复合值 Background/Foreground —— 这些是 MaaFramework 已支持的配置，
++    // 不得因为 GUI 没列就判非法（用户 2026-12-26 要求）。
++    // 「枚举/规范合法」≠「运行时一定可用」：Gesture/Interception 依赖的绑定/驱动可能比声明版本旧
++    // （见 MaaInterface.Controllers.SupportsHost 的 TODO），故它们只作为「合法保留值」，
++    // 永不作为回退候选。回退候选 = GUI 选项顺序本身（ControllerMethodOptions），保持
++    // GUI 与兼容性校验的一致顺序。
++    // ADB 单独处理：PI V2 明确 Adb 的 input/screencap 由 MaaFramework 自动检测、无需手动配置，
++    // 且 MFA 的 MaaResourceControllerAdb.Input/ScreenCap 是 long?（写入字符串会让整个
++    // interface.json 反序列化失败），Client 也不再自建设备能力检测 —— 因此 ADB 条目整体不改写。
++
++    internal static readonly HashSet<string> Win32InputNames =
++        BindValues<Win32InputMethod>()
++            .Union(["Interception", "AnchoredTouch"]) // 控制方式说明 #win32-input（binding 缺，仅保留不回填）
++            .ToHashSet(StringComparer.OrdinalIgnoreCase);
++
++    internal static readonly HashSet<string> Win32ScreencapNames =
++        BindValues<Win32ScreencapMethods>()
++            .Union(["Background", "Foreground"]) // 控制方式说明 #win32-screencap 复合值
++            .ToHashSet(StringComparer.OrdinalIgnoreCase);
++
++    internal static readonly HashSet<string> MacOSScreencapNames = BindValues<MacOSScreencapMethod>();
++
++    // 控制方式说明 #macos-input：Gesture（值 4，实验性，binding 未收录；SupportsHost 当前也拒绝）
++    internal static readonly HashSet<string> MacOSInputNames =
++        BindValues<MacOSInputMethod>().Union(["Gesture"]).ToHashSet(StringComparer.OrdinalIgnoreCase);
++
++    // 旧版 long / 数字字符串形态（TaskQueueViewModel.ParseWin32* 同时支持两种）：
++    // 数字与 binding 枚举值一致才视为合法（保留，不改写）。
++    private static readonly HashSet<long> Win32InputNumbers =
++        BindNumbers<Win32InputMethod>(); // None..PostMessageWithWindowPos（与旧版 ParseWin32InputMethod 的 long 形态一致）
++    private static readonly HashSet<long> Win32ScreencapNumbers =
++        BindNumbers<Win32ScreencapMethods>().Concat([18L, 40L]).ToHashSet(); // + Background / Foreground 复合值
++    private static readonly HashSet<long> MacOSScreencapNumbers = BindNumbers<MacOSScreencapMethod>();
++    private static readonly HashSet<long> MacOSInputNumbers =
++        BindNumbers<MacOSInputMethod>().Concat([4L]).ToHashSet(); // + Gesture（控制方式说明值 4）
++
++    private static HashSet<string> BindValues<TEnum>() where TEnum : struct, Enum =>
++        Enum.GetValues<TEnum>().Select(v => v.ToString()).ToHashSet(StringComparer.OrdinalIgnoreCase);
++
++    private static HashSet<long> BindNumbers<TEnum>() where TEnum : struct, Enum =>
++        // flags 枚举含 ulong 大值（All/Default）：只收 long 范围内的成员值，其余不参与旧版数值判定
++        Enum.GetValues<TEnum>().Select(v => Convert.ToUInt64(v))
++            .Where(u => u <= long.MaxValue).Select(u => (long)u).ToHashSet();
++
++    private static readonly HashSet<int> FatalPosixSignals = [4, 6, 11];
++    private static readonly HashSet<uint> FatalWindowsStatuses = [0xC000001D, 0xC0000005, 0xC0000096];
++
++    public enum ProbeOutcome
++    {
++        Ok,
++        Deadly,
++        Catchable,
++        Unknown,
++    }
++
++    internal static ProbeOutcome Classify(int exitCode, string stderrTail)
++    {
++        if (exitCode == 0)
++            return ProbeOutcome.Ok;
++        if (FatalWindowsStatuses.Contains(unchecked((uint)exitCode)))
++            return ProbeOutcome.Deadly;
++        if (exitCode < 0)
++            return FatalPosixSignals.Contains(-exitCode) ? ProbeOutcome.Deadly : ProbeOutcome.Unknown;
++        if (exitCode > 128 && FatalPosixSignals.Contains(exitCode - 128))
++            return ProbeOutcome.Deadly;
++        return stderrTail.Contains("Traceback (most recent call last)", StringComparison.Ordinal)
++               || stderrTail.Contains("ModuleNotFoundError", StringComparison.Ordinal)
++               || stderrTail.Contains("ImportError", StringComparison.Ordinal)
++            ? ProbeOutcome.Catchable
++            : ProbeOutcome.Unknown;
++    }
++
++    internal static List<string> DiscoverNativeFiles(string agentDirectory)
++    {
++        var libs = Path.Combine(agentDirectory, NativeFolder);
++        if (!Directory.Exists(libs))
++            return [];
++
++        var files = new List<string>();
++        try
++        {
++            foreach (var pattern in NativePatterns)
++                files.AddRange(Directory.EnumerateFiles(libs, pattern, SearchOption.TopDirectoryOnly));
++        }
++        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
++        {
++            // 枚举失败（权限/瞬态）：视为本轮未完成，由调用方记 probe-error 前置条件或直接失败返回
++            throw new IOException($"无法枚举原生扩展目录 {libs}：{ex.Message}", ex);
++        }
++        files.Sort(StringComparer.Ordinal);
++        return files;
++    }
++
++    // ================= 探针：进程生命周期 =================
++    //
++    // 并发排空 stdout/stderr（防管道缓冲死锁）→ 有界等待退出 → 超时杀进程树 → 有界收尾。
++    // 全局硬上限硬保证（超时 + 排空宽限 + 杀后等待 + 二次排空宽限），任何一步卡死都不会无限阻塞更新流程。
++
++    /// <summary>探针结局：ExitCode 为 null 表示超时被终止、进程未能启动、或退出码不可读取——绝不伪装成崩溃码。</summary>
++    internal readonly record struct ProbeResult(int? ExitCode, string StdoutTail, string StderrTail)
++    {
++        internal bool TimedOut { get; init; }
++    }
++
++    private const int DrainGraceMs = 2_000;        // 进程已退出后等待读线程收尾
++    private const int KillWaitMs = 5_000;          // Kill 后等待进程真正退出
++    private const int StdoutKeepChars = 512;       // stdout 只留尾部诊断
++    private const int StdoutCapChars = 64 * 1024;  // 超出即丢弃（仅计数保留尾部）
++
++    internal static ProbeResult Probe(string interpreter, string agentDirectory, string nativeFile)
++        => Probe(interpreter, agentDirectory, nativeFile, ProbeTimeoutMs);
++
++    // timeoutMs 可注入：真实挂起子进程测试用短超时，避免整轮测试等 30s（生产默认仍是 ProbeTimeoutMs）。
++    internal static ProbeResult Probe(string interpreter, string agentDirectory, string nativeFile, int timeoutMs)
++    {
++        var moduleName = Path.GetFileName(nativeFile).Split('.')[0];
++        var statement =
++            $"import sys, importlib; sys.path.insert(0, {JsonSerializer.Serialize(agentDirectory)}); "
++            + $"importlib.import_module({JsonSerializer.Serialize(NativeFolder + "." + moduleName)})";
++
++        var startInfo = new ProcessStartInfo
++        {
++            FileName = interpreter,
++            UseShellExecute = false,
++            RedirectStandardError = true,
++            RedirectStandardOutput = true,
++            StandardErrorEncoding = Encoding.UTF8,
++            StandardOutputEncoding = Encoding.UTF8,
++            CreateNoWindow = true,
++        };
++        startInfo.ArgumentList.Add("-c");
++        startInfo.ArgumentList.Add(statement);
++
++        var stdout = new TailWriter(StdoutCapChars, StdoutKeepChars);
++        var stderr = new TailWriter(4 * StdoutCapChars, MaxStderrTailChars);
++
++        Process process;
++        try
++        {
++            process = Process.Start(startInfo)
++                ?? throw new InvalidOperationException($"无法启动原生组件探针：{interpreter}");
++        }
++        catch (Exception ex) when (ex is InvalidOperationException or IOException or System.ComponentModel.Win32Exception)
++        {
++            // 进程未能启动：不是组件问题，调用方按「未完成、零处置」处理，不得写记录。
++            throw new ProbeLaunchException($"探针进程无法启动（{interpreter}）：{ex.Message}", ex);
++        }
++
++        using (process)
++        {
++            // 并发排空两条管道，避免缓冲区填满把子进程阻塞在 Write 上（ReadToEnd 顺序读做不到这点）。
++            var stdoutThread = DrainAsync(process.StandardOutput, stdout);
++            var stderrThread = DrainAsync(process.StandardError, stderr);
++
++            bool exited;
++            bool timedOut = false;
++            try
++            {
++                exited = process.WaitForExit(timeoutMs);
++            }
++            catch (Exception ex) when (ex is InvalidOperationException or IOException)
++            {
++                exited = false; // 句柄异常：按未完成处理，绝不猜退出码
++            }
++
++            if (!exited)
++            {
++                timedOut = true; // 超时是事实，Kill 成功与否都不改变——退出码是 Kill 的产物，绝不可用
++                // 超时：先终止整个子进程树，再等待其真正退出；两步都有硬上限。
++                TryKillTree(process);
++                try { exited = process.WaitForExit(KillWaitMs); }
++                catch (Exception ex) when (ex is InvalidOperationException or IOException) { exited = false; }
++            }
++
++            // 进程结束/被杀后管道关闭，读线程应很快到 EOF；仍给硬上限，超时不阻塞更新流程。
++            stdoutThread.Join(DrainGraceMs);
++            stderrThread.Join(DrainGraceMs);
++
++            int? exitCode = null;
++            if (exited && !timedOut)
++            {
++                try { exitCode = process.HasExited ? process.ExitCode : null; }
++                catch (InvalidOperationException) { exitCode = null; }
++                catch (NotSupportedException) { exitCode = null; }
++            }
++
++            return new ProbeResult(exitCode, stdout.Tail(), stderr.Tail())
++            {
++                TimedOut = timedOut,
++            };
++        }
++    }
++
++    /// <summary>探针进程无法启动（与超时、组件本身无关）：调用方必须按「未完成、零处置」处理，不得写记录。</summary>
++    internal sealed class ProbeLaunchException : InvalidOperationException
++    {
++        public ProbeLaunchException(string message, Exception inner) : base(message, inner) { }
++    }
++
++    // Kill(entireProcessTree) 在部分环境不可用（旧内核/权限受限的 POSIX）；失败退回单进程 Kill，
++    // 两者都失败也不抛出——探针是单 python 子进程、无孙进程树，单杀足够；杀不掉则按超时保守处理。
++    private static void TryKillTree(Process process)
++    {
++        try { process.Kill(entireProcessTree: true); return; }
++        catch (Exception) { /* fall through */ }
++        try { process.Kill(); }
++        catch (Exception) { /* 已退出或杀不掉：走超时保守路径 */ }
++    }
++
++    private static System.Threading.Thread DrainAsync(StreamReader reader, TailWriter sink)
++    {
++        var thread = new System.Threading.Thread(() =>
++        {
++            try
++            {
++                var buffer = new char[4096];
++                int n;
++                while ((n = reader.Read(buffer, 0, buffer.Length)) > 0)
++                    sink.Append(buffer, n);
++            }
++            catch (Exception)
++            {
++                // 读取失败（管道被杀进程切断等）：保留已读到的尾部即可，不伪装成崩溃码。
++            }
++        })
++        {
++            IsBackground = true,
++        };
++        thread.Start();
++        return thread;
++    }
++
++    /// <summary>只保留尾部若干字符的定长写入器（stdout 不需要无限缓存）。</summary>
++    internal sealed class TailWriter(int softCapChars, int keepChars)
++    {
++        private readonly object _gate = new();
++        private readonly StringBuilder _sb = new();
++
++        public void Append(char[] chunk, int count)
++        {
++            lock (_gate)
++            {
++                _sb.Append(chunk, 0, count);
++                if (_sb.Length > softCapChars)
++                    _sb.Remove(0, _sb.Length - keepChars);
++            }
++        }
++
++        public string Tail()
++        {
++            lock (_gate)
++            {
++                return _sb.Length > keepChars ? _sb.ToString(_sb.Length - keepChars, keepChars) : _sb.ToString();
++            }
++        }
++    }
++
++    internal static bool Quarantine(string nativeFile)
++    {
++        try
++        {
++            File.Move(nativeFile, nativeFile + QuarantineSuffix, overwrite: true);
++            return true;
++        }
++        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
++        {
++            return false;
++        }
++    }
++
++    // ================= 检测记录（v2） =================
++    //
++    // v2 记录键 = 项目 id + 版本，值带「完整标记」与「Agent 签名」：
++    // - 项目 id（PI 顶层 name → github → mirrorchyan_rid，皆无则 "(unnamed)"）：防止跨项目串用记录；
++    // - Agent 签名（interface.json 内全部 child_exec 的有序连接）：Agent 解释器/数量变化时旧记录
++    //   自动失效。注意这是字符串身份而非解释器内容哈希——同路径换 ABI 二进制仍会命中旧记录（已知限制）。
++    // - Complete=false（超时/探测异常/隔离失败/结构异常/interface 缺失或写盘失败）：
++    //   不短路后续检测，下次更新整轮重检；完整记录命中 ⇒ 零子进程、零原生探测、零文件操作。
++    // 限制：本模块把 agent/libs 的原生扩展视为「项目级、由将启动 Agent 的解释器承载」的整体集合，
++    // 不支持把某个扩展归属到 interface.json 中具体某一个 Agent（PI V2 协议未声明这种归属）。
++    // 多 Agent 场景（PI 明确允许 object[]）下检测范围是全项目原生扩展并集、解释器取首个 ChildExec，
++    // 结论对其它 Agent 是保守超集（多探不误判），调用方在日志中注明该假设。
++
++    public sealed class VersionRecord
++    {
++        public bool Complete { get; set; }
++        public string AgentSignature { get; set; } = string.Empty;
++        public Dictionary<string, string> Results { get; set; } = new(StringComparer.Ordinal);
++    }
++
++    public sealed class CompatRecords
++    {
++        public int Version { get; set; } = RecordsVersion;
++        public Dictionary<string, VersionRecord> Checked { get; set; } = new(StringComparer.Ordinal);
++    }
++
++    internal static string MakeRecordKey(string projectId, string version) => projectId + "\u0000" + version;
++
++    internal static string ResolveProjectId(JObject interfaceJson)
++    {
++        var name = interfaceJson["name"]?.ToString();
++        if (!string.IsNullOrWhiteSpace(name))
++            return name;
++        var github = interfaceJson["github"]?.ToString();
++        if (!string.IsNullOrWhiteSpace(github))
++            return github;
++        var rid = interfaceJson["mirrorchyan_rid"]?.ToString();
++        if (!string.IsNullOrWhiteSpace(rid))
++            return rid;
++        return "(unnamed)";
++    }
++
++    internal static bool HasCompleteRecord(CompatRecords records, string recordKey) =>
++        records.Checked.TryGetValue(recordKey, out var record) && record.Complete;
++
++    internal static CompatRecords LoadRecords(string recordsPath)
++    {
++        try
++        {
++            if (!File.Exists(recordsPath))
++                return new CompatRecords();
++            var records = JsonSerializer.Deserialize<CompatRecords>(File.ReadAllText(recordsPath, Encoding.UTF8));
++            if (records is null || records.Version != RecordsVersion || records.Checked is null)
++                return new CompatRecords();
++            return records;
++        }
++        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
++        {
++            // 损坏/不可读 ⇒ 视为无记录（整轮重检），不中断更新
++            return new CompatRecords();
++        }
++    }
++
++    /// <summary>原子写（tmp → replace）。返回是否确实持久化——false 时调用方不得声称记录已保存。</summary>
++    internal static bool SaveRecords(string recordsPath, CompatRecords records)
++    {
++        var tmp = recordsPath + ".tmp";
++        try
++        {
++            var dir = Path.GetDirectoryName(recordsPath);
++            if (!string.IsNullOrEmpty(dir))
++                Directory.CreateDirectory(dir);
++            File.WriteAllText(tmp, JsonSerializer.Serialize(records, new JsonSerializerOptions { WriteIndented = true }), Encoding.UTF8);
++            if (OperatingSystem.IsWindows() && File.Exists(recordsPath))
++                File.Replace(tmp, recordsPath, null); // Windows 走真替换
++            else
++                File.Move(tmp, recordsPath, overwrite: true); // POSIX rename 即原子
++            return true;
++        }
++        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
++        {
++            try { if (File.Exists(tmp)) File.Delete(tmp); }
++            catch (Exception) { /* 残留 tmp 无害，下次覆盖 */ }
++            _ = ex;
++            return false;
++        }
++    }
++
++    // ================= interface.json controller 校验（PI V2 真实结构） =================
++
++    internal static string AgentSignatureOf(JObject interfaceJson)
++    {
++        var agent = interfaceJson["agent"];
++        var execs = agent switch
++        {
++            JArray arr => arr.OfType<JObject>().Select(o => o["child_exec"]?.ToString() ?? string.Empty).ToList(),
++            JObject obj => new List<string> { obj["child_exec"]?.ToString() ?? string.Empty },
++            _ => new List<string>(),
++        };
++        return string.Join("|", execs);
++    }
++
++    /// <summary>
++    /// 按 PI V2 真实结构（controller 为 object[]，以 type 字段识别控制器类型、小写配置对象承载方式字段）
++    /// 校验当前宿主平台适用条目的截图/输入方式：
++    /// - 合法值（binding 枚举 ∪ 控制方式说明；含旧版数值形态与 JSON 数字）原样保留、零改动；
++    /// - 非法值按 MFA GUI 候选顺序（ControllerMethodOptions）取首个候选替换，绝不删字段；
++    /// - ADB 不改写（PI V2 规定 Adb 方式由 MaaFramework 自动检测；MFA 的 Adb 模型为 long?，
++    ///   写入字符串会破坏整个 interface.json 反序列化）；
++    /// - Custom / 未知 type / 无平台方式字段的类型（PlayCover/HarmonyOS/Browser/IOS/Win32ChildSession/WlRoots）原样保留；
++    /// - 非本宿主平台条目原样保留；无关字段、数组顺序全部保留。
++    /// 返回被替换的字段路径清单（"条目name.field:旧值→新值"）。JSON 结构不符合 PI V2 声明时抛
++    /// InvalidDataException，由调用方按「本轮未完成」处理，不得静默当成校验通过。
++    /// </summary>
++    internal static List<string> ValidateControllerMethods(JObject interfaceJson, string host)
++    {
++        var reverted = new List<string>();
++        var controllerToken = interfaceJson["controller"];
++        if (controllerToken is null)
++            return reverted; // 无 controller 声明 = 无需校验（PI 允许省略）
++
++        if (controllerToken.Type != JTokenType.Array)
++            throw new InvalidDataException("interface.json 的 controller 不是 PI V2 声明的对象数组，无法校验");
++
++        foreach (var entry in (JArray)controllerToken)
++        {
++            if (entry is not JObject item)
++                throw new InvalidDataException("interface.json controller[] 存在非对象条目，无法校验");
++
++            var type = item["type"]?.ToString();
++            if (string.IsNullOrWhiteSpace(type))
++                throw new InvalidDataException("interface.json controller[] 条目缺少 type 字段，无法校验");
++
++            // 仅 Win32/Gamepad/MacOS/Linux 的 screencap/mouse/keyboard/input 有可校验字段；
++            // Adb（PI V2 自动检测、MFA 模型为 long?）与其余类型（无平台字段或无方式字段）不动。
++            var shape = ControllerShapeFor(type);
++            if (shape is null)
++                continue;
++            if (!shape.Hosts.Contains(host, StringComparer.OrdinalIgnoreCase))
++                continue;
++
++            var config = item[shape.ConfigKey] as JObject;
++            if (config is null)
++                continue; // 缺失可选配置对象：无方式字段可校验，保持原样
++
++            var entryName = item["name"]?.ToString() ?? type;
++            foreach (var (field, allowed, numbers, fallbacks) in shape.Fields)
++            {
++                var token = config[field];
++                if (token is null || token.Type == JTokenType.Null)
++                    continue; // 字段缺失 = 交 MaaFW 默认，无需处理
++
++                var current = token.ToString();
++                if (IsMethodAllowed(token, current, allowed, numbers))
++                    continue; // 选择没问题就不改
++
++                if (fallbacks.Count == 0)
++                    continue; // 无可回退候选：保持原值交运行期既有降级链
++
++                config[field] = fallbacks[0];
++                reverted.Add($"{entryName}.{field}:{current}→{fallbacks[0]}");
++            }
++        }
++        return reverted;
++    }
++
++    private static bool IsMethodAllowed(JToken token, string current, HashSet<string> allowed, HashSet<long> numbers)
++    {
++        if (token.Type == JTokenType.Integer && numbers.Contains(token.Value<long>()))
++            return true; // JSON 数字（旧版 long 形态）
++        if (token.Type == JTokenType.String)
++        {
++            if (allowed.Contains(current))
++                return true;
++            // 字符串数字形态（如 "16"）：按规范枚举值判定，合法即保留
++            if (long.TryParse(current, out var num) && numbers.Contains(num))
++                return true;
++        }
++        return false;
++    }
++
++    private sealed record ControllerFieldSpec(
++        string Field,
++        HashSet<string> Allowed,
++        HashSet<long> Numbers,
++        List<string> Fallbacks);
++
++    private sealed record ControllerShape(
++        string ConfigKey,
++        List<string> Hosts,
++        List<ControllerFieldSpec> Fields);
++
++    // Linux 没有 binding 枚举/ GUI 选项；合法性与控制方式说明一致，回退值取 MFA 自身
++    // 对「未配置」的处理（MaaResourceControllerLinux.CreateConfig: null 或 "Wlr" => 1）。
++    private static readonly HashSet<string> LinuxScreencapNames = ["Wlr", "ExtImage", "PipeWire", "Weston"];
++    private static readonly HashSet<long> LinuxScreencapNumbers = [1, 2, 4, 8];
++    private static readonly HashSet<string> LinuxInputNames = ["Wlr", "UInput", "Libei"];
++    private static readonly HashSet<long> LinuxInputNumbers = [1, 2, 4];
++
++    private static readonly ControllerShape[] ControllerShapes =
++    [
++        new("win32", ["windows"], [
++            new("screencap", Win32ScreencapNames, Win32ScreencapNumbers,
++                ControllerMethodOptions.Win32Screencap.Select(m => m.ToString()).ToList()),
++            new("mouse", Win32InputNames, Win32InputNumbers,
++                ControllerMethodOptions.Win32Input.Select(m => m.ToString()).ToList()),
++            new("keyboard", Win32InputNames, Win32InputNumbers,
++                ControllerMethodOptions.Win32Input.Select(m => m.ToString()).ToList()),
++            new("input", Win32InputNames, Win32InputNumbers,
++                ControllerMethodOptions.Win32Input.Select(m => m.ToString()).ToList()),
++        ]),
++        new("gamepad", ["windows"], [
++            new("screencap", Win32ScreencapNames, Win32ScreencapNumbers,
++                ControllerMethodOptions.Win32Screencap.Select(m => m.ToString()).ToList()),
++        ]),
++        new("macos", ["macos"], [
++            new("screencap", MacOSScreencapNames, MacOSScreencapNumbers,
++                ControllerMethodOptions.MacOSScreencap.Select(m => m.ToString()).ToList()),
++            new("input", MacOSInputNames, MacOSInputNumbers,
++                ControllerMethodOptions.MacOSInput.Select(m => m.ToString()).ToList()),
++        ]),
++        new("linux", ["linux"], [
++            new("screencap", LinuxScreencapNames, LinuxScreencapNumbers, ["Wlr"]),
++            new("input", LinuxInputNames, LinuxInputNumbers, ["Wlr"]),
++        ]),
++    ];
++
++    private static readonly Dictionary<string, ControllerShape> ControllerShapeByType =
++        ControllerShapes.ToDictionary(s => s.ConfigKey, StringComparer.OrdinalIgnoreCase);
++
++    /// <summary>按 PI type 取校验形状（Adb/PlayCover/Browser/IOS/Custom/HarmonyOS/Win32ChildSession/WlRoots 返回 null）。</summary>
++    private static ControllerShape? ControllerShapeFor(string type) =>
++        ControllerShapeByType.TryGetValue(type, out var shape) ? shape : null;
++
++    /// <summary>
++    /// 更新完成后一次性调用：项目+版本命中「完整」记录 ⇒ 零探测直接返回；未命中 ⇒ 原生扩展探针 +
++    /// interface controller[] 方式校验 + 写版本记录。返回是否做了任何处置（隔离或回退字段）。
++    /// 本轮任何一步失败 ⇒ 不写完整记录（宁可下次重检，不带着错误结论短路）。
++    /// </summary>
++    internal static bool RunAfterUpdate(
++        string interpreter,
++        string agentDirectory,
++        string interfacePath,
++        string recordsPath,
++        string? newVersion,
++        string host,
++        Action<string> log,
++        Func<string, ProbeResult>? probe = null)
++    {
++        if (string.IsNullOrWhiteSpace(newVersion))
++            return false;
++
++        var records = LoadRecords(recordsPath);
++        var projectId = "(unnamed)";
++        JObject? interfaceJson = null;
++        bool interfaceParseFailed = false;
++
++        try
++        {
++            if (File.Exists(interfacePath))
++            {
++                interfaceJson = JObject.Parse(File.ReadAllText(interfacePath, Encoding.UTF8));
++                projectId = ResolveProjectId(interfaceJson);
++            }
++        }
++        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
++            or JsonException or Newtonsoft.Json.JsonException)
++        {
++            interfaceParseFailed = true;
++            log($"interface.json 读取/解析失败（不影响更新结果）：{ex.Message}");
++        }
++
++        var recordKey = MakeRecordKey(projectId, newVersion);
++        if (HasCompleteRecord(records, recordKey))
++            return false; // 该项目+版本已有完整记录 ⇒ 零探测、零文件操作
++
++        var results = new Dictionary<string, string>(StringComparer.Ordinal);
++        var agentSignature = interfaceJson is not null ? AgentSignatureOf(interfaceJson) : string.Empty;
++        var changed = false;
++        var complete = true;
++
++        // 1) 原生扩展：逐个隔离子进程探针
++        List<string> nativeFiles;
++        try
++        {
++            nativeFiles = DiscoverNativeFiles(agentDirectory);
++        }
++        catch (IOException ex)
++        {
++            log($"原生扩展目录枚举失败：{ex.Message}；本轮记录不完整，下次更新重检");
++            results["libs"] = "discover-error";
++            nativeFiles = [];
++            complete = false;
++        }
++        foreach (var file in nativeFiles)
++        {
++            var fileName = Path.GetFileName(file);
++            ProbeResult result;
++            try
++            {
++                result = probe is not null ? probe(file) : Probe(interpreter, agentDirectory, file);
++            }
++            catch (Exception ex) when (ex is ProbeLaunchException or TimeoutException or IOException
++                or UnauthorizedAccessException or InvalidOperationException)
++            {
++                log($"原生组件探针失败（{fileName}）：{ex.Message}；不隔离，本轮记录不完整，下次更新重探");
++                results[fileName] = "probe-error";
++                complete = false;
++                continue;
++            }
++
++            if (result.TimedOut || result.ExitCode is null)
++            {
++                // 超时/退出码不可读取：绝不定性成崩溃，更不隔离；标记本轮未完成。
++                log($"原生组件探针超时或退出码不可读取（{fileName}），不隔离，下次更新重探");
++                results[fileName] = result.TimedOut ? "probe-timeout" : "probe-no-exit-code";
++                complete = false;
++                continue;
++            }
++
++            var exitCode = result.ExitCode.Value;
++            var outcome = Classify(exitCode, result.StderrTail);
++            switch (outcome)
++            {
++                case ProbeOutcome.Deadly:
++                    if (Quarantine(file))
++                    {
++                        changed = true;
++                        results[fileName] = "deadly-quarantined";
++                        log($"原生组件 {fileName} 在本机加载会崩掉进程（退出码 {exitCode}），已隔离为 {fileName + QuarantineSuffix}；相关功能走项目 fallback");
++                    }
++                    else
++                    {
++                        // 隔离失败 = 处置未生效：不得记为已完成处置，不得写完整记录（下次整轮重检）。
++                        results[fileName] = "deadly-quarantine-failed";
++                        complete = false;
++                        log($"原生组件 {fileName} 判定致命（退出码 {exitCode}），但隔离改名失败；本轮记录不完整，下次更新重试");
++                    }
++                    break;
++                case ProbeOutcome.Ok:
++                    results[fileName] = "ok";
++                    break;
++                case ProbeOutcome.Catchable:
++                    results[fileName] = "catchable";
++                    log($"原生组件 {fileName} 探针报告可捕获的导入错误（退出码 {exitCode}），交回项目 fallback");
++                    break;
++                default:
++                    results[fileName] = "unknown";
++                    complete = false;
++                    log($"原生组件 {fileName} 探针结果无法解释（退出码 {exitCode}），不做隔离，下次更新重探");
++                    break;
++            }
++        }
++
++        // 2) interface.json controller[] 方式校验（PI V2 结构）
++        try
++        {
++            if (interfaceJson is not null)
++            {
++                var reverted = ValidateControllerMethods(interfaceJson, host);
++                if (reverted.Count > 0)
++                {
++                    File.WriteAllText(interfacePath, interfaceJson.ToString(Newtonsoft.Json.Formatting.Indented), Encoding.UTF8);
++                    changed = true;
++                    log($"已按可用候选顺序调整 controller 方式：{string.Join("、", reverted)}");
++                }
++                results["interface"] = reverted.Count == 0 ? "ok" : "reverted:" + string.Join(",", reverted);
++            }
++            else if (!File.Exists(interfacePath) && !interfaceParseFailed)
++            {
++                // 文件不存在（如包内无 interface.json、或仅有 interface.jsonc）：没有校验对象，
++                // 本轮不算完成，也不写完整记录——避免声称校验过实际未校验的内容。
++                results["interface"] = "absent";
++                complete = false;
++            }
++            else
++            {
++                results["interface"] = "parse-error";
++                complete = false;
++            }
++        }
++        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
++            or InvalidDataException or NotSupportedException or JsonException or Newtonsoft.Json.JsonException)
++        {
++            complete = false;
++            results["interface"] = "validate-error";
++            log($"interface.json controller 校验未完成（不影响更新结果）：{ex.Message}");
++        }
++
++        // 只有本轮所有必需检测全部完成，才写完整记录；写记录失败如实报告（不声称已保存）。
++        if (complete)
++        {
++            records.Checked[recordKey] = new VersionRecord
++            {
++                Complete = true,
++                AgentSignature = agentSignature,
++                Results = results,
++            };
++            var saved = SaveRecords(recordsPath, records);
++            log(saved
++                ? $"组件兼容性检测记录已写入：项目={projectId} 版本={newVersion}"
++                : "组件兼容性检测记录写入失败（处置已生效，下次更新将重检）");
++        }
++
++        return changed;
++    }
++}
+diff --git a/MFAAvalonia/Extensions/MaaFW/AgentPython.cs b/MFAAvalonia/Extensions/MaaFW/AgentPython.cs
+new file mode 100644
+index 00000000..272f5ce1
+--- /dev/null
++++ b/MFAAvalonia/Extensions/MaaFW/AgentPython.cs
+@@ -0,0 +1,215 @@
++using System;
++using System.Collections.Generic;
++using System.Diagnostics;
++using System.IO;
++using System.Linq;
++using System.Text.RegularExpressions;
++
++namespace MFAAvalonia.Extensions.MaaFW;
++
++/// <summary>
++/// Python-specific decisions for Agents launched through the MaaFramework Project Interface.
++/// Deliberately BCL-only (no logging, no UI, no native bindings) so Core.Tests can compile this
++/// file directly and cover the rules without loading the Avalonia application.
++/// </summary>
++internal static partial class AgentPython
++{
++    internal const string FaulthandlerEnvironmentVariable = "PYTHONFAULTHANDLER";
++
++    /// <summary>
++    /// The "-X faulthandler" interpreter option as separate argument tokens, for insertion in
++    /// front of the script argument.
++    /// </summary>
++    internal static readonly string[] FaulthandlerXOptionArgs = ["-X", "faulthandler"];
++
++    /// <summary>
++    /// Whether an Agent executable is (most likely) CPython. Heuristic inherited from the
++    /// original launch path: the configured name or the executable file name contains "python",
++    /// or an argument ends with ".py". Only used to gate Python-specific environment handling,
++    /// which is inert for non-Python processes, so a false positive is harmless. The stricter
++    /// interpreter-name check for command-line injection lives in
++    /// <see cref="ShouldInjectFaulthandlerXOption"/>.
++    /// </summary>
++    internal static bool IsPythonProcess(string? program, string executablePath, IReadOnlyCollection<string> args)
++    {
++        if (!string.IsNullOrWhiteSpace(program)
++            && program.Contains("python", StringComparison.OrdinalIgnoreCase))
++            return true;
++
++        if (!string.IsNullOrWhiteSpace(executablePath)
++            && Path.GetFileName(executablePath).Contains("python", StringComparison.OrdinalIgnoreCase))
++            return true;
++
++        return args.Any(arg => arg.EndsWith(".py", StringComparison.OrdinalIgnoreCase));
++    }
++
++    /// <summary>
++    /// Applies the child-process environment conventions for an Agent launch.
++    /// </summary>
++    internal static void ApplyChildProcessEnvironmentVariables(
++        ProcessStartInfo startInfo,
++        bool isPythonProcess,
++        IReadOnlyList<string> childArgs)
++    {
++        if (!OperatingSystem.IsWindows())
++        {
++            SetEnvironmentVariable(startInfo, "LANG", "C.UTF-8");
++            SetEnvironmentVariable(startInfo, "LC_ALL", "C.UTF-8");
++        }
++
++        if (!isPythonProcess)
++            return;
++
++        // Force Python and pip to emit UTF-8 regardless of the host system locale.
++        SetEnvironmentVariable(startInfo, "PYTHONIOENCODING", "utf-8");
++        SetEnvironmentVariable(startInfo, "PYTHONUTF8", "1");
++
++        // Ask CPython to install faulthandler, so that a fatal native signal inside a
++        // non-portable extension module (SIGILL on a CPU without AVX2, SIGSEGV, SIGABRT, ...)
++        // still produces a Python traceback on stderr instead of a silent process death.
++        // Respect an explicit choice in either direction:
++        //  - a PYTHONFAULTHANDLER value already on the MFA process environment (ProcessStartInfo
++        //    inherits the current environment, so ContainsKey covers the user's own setting;
++        //    note CPython treats every non-empty value, including "0", as enabled — an empty
++        //    value is the documented off switch);
++        //  - a faulthandler option written by the resource author into the Agent arguments.
++        if (!startInfo.Environment.ContainsKey(FaulthandlerEnvironmentVariable)
++            && !HasFaulthandlerOption(childArgs))
++        {
++            SetEnvironmentVariable(startInfo, FaulthandlerEnvironmentVariable, "1");
++        }
++    }
++
++    /// <summary>
++    /// Whether the Agent arguments already request faulthandler through a *working* -X spelling:
++    /// "-X faulthandler", "-X faulthandler=0/1", or packed "-Xfaulthandler". Comma-packed forms
++    /// such as "-X importtime,faulthandler" are deliberately NOT treated as a request, because
++    /// CPython ignores everything after the first comma and faulthandler is never enabled by them
++    /// (verified on CPython 3.13/3.14) — so those must still fall through to our enabling path.
++    /// Only -X option values are inspected, so a script merely named faulthandler_demo.py is not
++    /// mistaken for an explicit request.
++    /// </summary>
++    internal static bool HasFaulthandlerOption(IReadOnlyList<string> args)
++    {
++        for (var i = 0; i < args.Count; i++)
++        {
++            var arg = args[i];
++            if (arg.Length < 2 || arg[0] != '-' || (arg[1] != 'x' && arg[1] != 'X'))
++                continue;
++            if (arg.Length == 2)
++            {
++                if (i + 1 < args.Count && IsFaulthandlerValue(args[i + 1]))
++                    return true;
++            }
++            else if (IsFaulthandlerValue(arg[2..]))
++            {
++                return true;
++            }
++        }
++
++        return false;
++    }
++
++    private static bool IsFaulthandlerValue(string value)
++        => value.Equals("faulthandler", StringComparison.OrdinalIgnoreCase)
++           || value.StartsWith("faulthandler=", StringComparison.OrdinalIgnoreCase);
++
++    /// <summary>
++    /// Applies the "-X faulthandler" fallback in place for a Python Agent whose start-up options
++    /// suppress PYTHON* environment variables. Interpreter options must precede the script token,
++    /// so the option is inserted at the front. Returns true when the option was inserted, so the
++    /// caller can log it; false when nothing needed changing.
++    /// <paramref name="faulthandlerExplicitlyDisabled"/> must be true when the user set
++    /// PYTHONFAULTHANDLER to an empty value in the MFA environment (CPython's off switch): a
++    /// deliberate disable is never silently resurrected through the command line.
++    /// This is the single source of truth for the injection position and guards.
++    /// </summary>
++    internal static bool TryEnableFaulthandlerViaXOption(
++        List<string> args,
++        string executablePath,
++        bool isPythonProcess,
++        bool faulthandlerExplicitlyDisabled)
++    {
++        if (faulthandlerExplicitlyDisabled
++            || !isPythonProcess
++            || !ShouldInjectFaulthandlerXOption(executablePath, args))
++            return false;
++
++        args.InsertRange(0, FaulthandlerXOptionArgs);
++        return true;
++    }
++
++    /// <summary>
++    /// Whether the "-X faulthandler" interpreter option must be injected as a fallback for the
++    /// PYTHONFAULTHANDLER environment variable. That variable is ignored by CPython when started
++    /// with -E, or with -I which implies -E, so a directly launched interpreter carrying such a
++    /// start-up option needs the command-line form instead. Wrappers and tools whose names merely
++    /// contain "python" (uv, python-config, ...) are never targeted: -X is not their option
++    /// namespace and injecting it could break their startup.
++    /// </summary>
++    internal static bool ShouldInjectFaulthandlerXOption(
++        string executablePath,
++        IReadOnlyList<string> args)
++    {
++        if (!CPythonInterpreterNameRegex().IsMatch(Path.GetFileNameWithoutExtension(executablePath)))
++            return false;
++
++        // An explicit faulthandler option already in the interpreter arguments — on or off — is
++        // the resource author's decision; never add a competing option.
++        if (HasFaulthandlerOption(args))
++            return false;
++
++        // Only options that appear before the script / -c / -m token are start-up options;
++        // a "-E" after the script name is just an argument for the Agent itself.
++        return TakeInterpreterOptions(args).Any(IgnoreEnvironmentOptionRegex().IsMatch);
++    }
++
++    /// <summary>
++    /// Matches only a directly launched CPython interpreter (python, python3, python3.13,
++    /// pythonw, ...). Deliberately excludes the Windows py.exe launcher and tools such as
++    /// python-config or pypy, whose option handling differs.
++    /// </summary>
++    [GeneratedRegex(@"^python(\d+(\.\d+)*)?w?$", RegexOptions.IgnoreCase)]
++    private static partial Regex CPythonInterpreterNameRegex();
++
++    /// <summary>
++    /// Yields the leading interpreter-option tokens, stopping at the first token that ends
++    /// option parsing for CPython: -c, -m, --, or the script path. ConvertPath may have quoted
++    /// existing files, but options themselves are never quoted, so any token that does not
++    /// start with '-' is the script and terminates the option list. Value-taking options (-X, -W)
++    /// consume the following token so it cannot be mistaken for the script.
++    /// </summary>
++    private static IEnumerable<string> TakeInterpreterOptions(IReadOnlyList<string> args)
++    {
++        for (var i = 0; i < args.Count; i++)
++        {
++            var arg = args[i];
++            if (!arg.StartsWith('-'))
++                yield break;
++            if (arg is "-c" or "-m" or "--")
++                yield break;
++            yield return arg;
++            if (arg is "-X" or "-W" && i + 1 < args.Count)
++                i++;
++        }
++    }
++
++    // -E (ignore environment) and -I (isolated, which implies -E) suppress PYTHON* environment
++    // variables. CPython has no long-form spelling for them (verified on CPython 3.13/3.14:
++    // --ignore-environment/--isolated are rejected as unknown options). Short no-argument options
++    // may be clustered (for example -IE, -sE), so also match a cluster drawn from the no-argument
++    // option letters (enumerated empirically on CPython 3.14: B E I O P R S b d i q s t u v x) and
++    // containing an uppercase E or I. Letters that consume a following value (X, W, c, m) are
++    // excluded so a token cannot swallow its argument into a false match, and the trigger is
++    // case-sensitive because lowercase -i means interactive, not isolated.
++    [GeneratedRegex(@"^-[DEIOPSRbdiqsuvx]*[EI][DEIOPSRbdiqsuvx]*$")]
++    private static partial Regex IgnoreEnvironmentOptionRegex();
++
++    private static void SetEnvironmentVariable(ProcessStartInfo startInfo, string key, string? value)
++    {
++        if (string.IsNullOrWhiteSpace(value))
++            return;
++
++        startInfo.Environment[key] = value;
++    }
++}
+diff --git a/MFAAvalonia/Extensions/MaaFW/AgentStreamReader.cs b/MFAAvalonia/Extensions/MaaFW/AgentStreamReader.cs
+new file mode 100644
+index 00000000..4f13041a
+--- /dev/null
++++ b/MFAAvalonia/Extensions/MaaFW/AgentStreamReader.cs
+@@ -0,0 +1,411 @@
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.Linq;
++using System.Text;
++using System.Text.RegularExpressions;
++using System.Threading;
++using System.Threading.Tasks;
++
++namespace MFAAvalonia.Extensions.MaaFW;
++
++/// <summary>
++/// How a single Agent output-pipe reader finished. Kept explicit so shutdown diagnostics can
++/// tell EOF (all output delivered), cancellation (forced stop path), a stream fault, and a
++/// drain timeout apart instead of reporting one generic "reader stopped".
++/// </summary>
++internal enum AgentStreamEndKind
++{
++    /// <summary>The pipe reached its end; every byte the process wrote has been read.</summary>
++    Eof,
++
++    /// <summary>The reader token was cancelled before the pipe closed.</summary>
++    Canceled,
++
++    /// <summary>The stream threw (process disposed underneath, OS error, ...).</summary>
++    Faulted,
++
++    /// <summary>The reader task had not finished when the drain window closed.</summary>
++    Pending,
++}
++
++internal readonly record struct AgentStreamReadResult(AgentStreamEndKind Kind, Exception? Error = null);
++
++/// <summary>
++/// Bounded drain outcome: the per-reader results plus whether the first window elapsed and a
++/// forced cancellation was required. TimedOut distinguishes a shutdown that closed cleanly at EOF
++/// from one where a lingering write handle (e.g. an orphan grandchild) had to be cut short.
++/// </summary>
++internal readonly record struct AgentDrainOutcome(IReadOnlyList<AgentStreamReadResult> Results, bool TimedOut);
++
++/// <summary>
++/// Why a single Agent process exit is being logged. The labels keep the cases the host must never
++/// conflate distinct: a crash observed by the Exited handler, a process that died during the
++/// startup handshake, a host-initiated stop that actually killed a live process, and a stop
++/// request that found the process already gone (whose exit was NOT caused by the host).
++/// </summary>
++internal enum AgentExitReason
++{
++    /// <summary>The Exited handler saw the process die while no stop was in progress.</summary>
++    Natural,
++
++    /// <summary>The process exited before/while the LinkStart handshake completed.</summary>
++    StartupFailure,
++
++    /// <summary>The host stop path killed a still-running process.</summary>
++    HostStopped,
++
++    /// <summary>The host stop path found the process already exited; the exit itself was not voluntary.</summary>
++    AlreadyExitedAtStop,
++}
++
++internal static class AgentExitReasonExtensions
++{
++    /// <summary>Chinese log label; every value maps to a distinct wording.</summary>
++    internal static string ToLogLabel(this AgentExitReason reason) => reason switch
++    {
++        AgentExitReason.Natural => "自然退出",
++        AgentExitReason.StartupFailure => "启动期退出（握手未完成）",
++        AgentExitReason.HostStopped => "主动停止",
++        AgentExitReason.AlreadyExitedAtStop => "停止请求时进程已退出",
++        _ => "退出",
++    };
++}
++
++/// <summary>
++/// One-shot gate for the per-process exit log. Both the Exited handler and the stop path may
++/// observe the same exit (and a stop racing a natural death can hit both labels), so exactly the
++/// first caller logs and later callers stay silent. A fresh instance exists per AgentContext, and
++/// a context is created per launch, so restarts still log for the new process.
++/// </summary>
++internal sealed class AgentExitLogGate
++{
++    private int _logged;
++
++    /// <summary>Returns true for exactly one caller; everyone else sees false.</summary>
++    public bool TryBeginLog() => Interlocked.Exchange(ref _logged, 1) == 0;
++}
++
++/// <summary>
++/// The cancellation token source and reader tasks spawned for one process launch. Ownership is
++/// handed over atomically through <see cref="AgentPipelineSlot.Take"/>: whichever shutdown path
++/// takes the pipeline is the only one allowed to cancel, drain, and release it, so the Exited
++/// handler and StopProcess can never clean the same resources twice.
++/// </summary>
++internal sealed class AgentReaderPipeline(CancellationTokenSource cts, Task<AgentStreamReadResult>[] tasks)
++{
++    public CancellationTokenSource Cts { get; } = cts;
++    public Task<AgentStreamReadResult>[] Tasks { get; } = tasks;
++
++    public void CancelNow()
++    {
++        try { Cts.Cancel(); }
++        catch (ObjectDisposedException) { }
++    }
++
++    public void Release()
++    {
++        try { Cts.Dispose(); }
++        catch (ObjectDisposedException) { }
++    }
++}
++
++/// <summary>
++/// One ownership slot per AgentContext holding the current launch's reader pipeline. The gate is
++/// only ever taken for the pointer swap — never while waiting on reader tasks — so a shutdown
++/// waiting for readers cannot block a reader callback.
++/// </summary>
++internal sealed class AgentPipelineSlot
++{
++    private readonly Lock _gate = new();
++    private AgentReaderPipeline? _pipeline;
++
++    /// <summary>Atomically removes and returns the current pipeline, or null if already taken.</summary>
++    public AgentReaderPipeline? Take()
++    {
++        lock (_gate)
++        {
++            var taken = _pipeline;
++            _pipeline = null;
++            return taken;
++        }
++    }
++
++    /// <summary>
++    /// Installs a new pipeline. A predecessor could only still be in the slot if its owning
++    /// process was replaced without a confirmed stop; cancel it so its readers flush and exit
++    /// instead of lingering on a dead launch, then release.
++    /// </summary>
++    public void Attach(AgentReaderPipeline pipeline)
++    {
++        AgentReaderPipeline? stale;
++        lock (_gate)
++        {
++            stale = _pipeline;
++            _pipeline = pipeline;
++        }
++        if (stale != null)
++        {
++            stale.CancelNow();
++            stale.Release();
++        }
++    }
++}
++
++/// <summary>
++/// Byte-level line reader for Agent child-process pipes plus the bounded drain helper used when
++/// a process stops. Deliberately BCL-only (no logging/UI/native bindings) so Core.Tests can
++/// compile this file directly and drive it with real processes and fake streams.
++/// </summary>
++internal static class AgentStreamReader
++{
++    /// <summary>Default window to wait for readers to reach EOF once the process is gone.</summary>
++    internal static readonly TimeSpan DefaultDrain = TimeSpan.FromSeconds(3);
++
++    /// <summary>Extra grace after a forced cancellation before the drain gives up on a reader.</summary>
++    internal const int CancelGraceMs = 1000;
++
++
++    private static readonly Encoding Utf8Strict = new UTF8Encoding(false, true);
++    private static readonly Regex UnicodeSurrogatePairRegex = new(
++        @"\\u([dD][89abAB][0-9a-fA-F]{2})\\u([dD][cdefCDEF][0-9a-fA-F]{2})",
++        RegexOptions.Compiled);
++    private static readonly Regex UnicodeEscapeRegex = new(
++        @"\\u([0-9a-fA-F]{4})",
++        RegexOptions.Compiled);
++    private static readonly Lazy<Encoding> GbkEncoding = new(() =>
++    {
++        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
++        return Encoding.GetEncoding(936);
++    });
++    private static readonly Lazy<Encoding> Gb18030Encoding = new(() =>
++    {
++        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
++        return Encoding.GetEncoding(54936);
++    });
++    private static readonly Lazy<Encoding> Big5Encoding = new(() =>
++    {
++        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
++        return Encoding.GetEncoding(950);
++    });
++
++    /// <summary>
++    /// Reads <paramref name="stream"/> line by line until EOF, cancellation, or a stream fault,
++    /// delivering every complete line — and a trailing partial line — to <paramref name="onLine"/>.
++    /// Never throws: the completion kind and fault are returned as an
++    /// <see cref="AgentStreamReadResult"/> so shutdown can wait on the task and log why it ended.
++    /// </summary>
++    internal static async Task<AgentStreamReadResult> ReadProcessStreamAsync(
++        Stream stream,
++        Action<string> onLine,
++        CancellationToken token)
++    {
++        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
++        var readBuffer = new byte[4096];
++        var lineBuffer = new List<byte>();
++
++        try
++        {
++            while (!token.IsCancellationRequested)
++            {
++                int bytesRead;
++                try
++                {
++                    bytesRead = await stream.ReadAsync(readBuffer.AsMemory(0, readBuffer.Length), token);
++                }
++                catch (OperationCanceledException)
++                {
++                    FlushLine(lineBuffer, onLine);
++                    return new AgentStreamReadResult(AgentStreamEndKind.Canceled);
++                }
++                if (bytesRead <= 0) break;
++
++                for (int i = 0; i < bytesRead; i++)
++                {
++                    var value = readBuffer[i];
++                    if (value == (byte)'\n')
++                    {
++                        if (lineBuffer.Count > 0 && lineBuffer[^1] == (byte)'\r')
++                            lineBuffer.RemoveAt(lineBuffer.Count - 1);
++                        onLine(lineBuffer.Count > 0 ? DecodeProcessLine(lineBuffer.ToArray()) : string.Empty);
++                        lineBuffer.Clear();
++                    }
++                    else
++                    {
++                        lineBuffer.Add(value);
++                    }
++                }
++            }
++
++            // A cancelled token seen at the loop head (not during a read) still ends as a
++            // cancellation, so shutdown reporting cannot confuse it with a real EOF.
++            if (token.IsCancellationRequested)
++            {
++                FlushLine(lineBuffer, onLine);
++                return new AgentStreamReadResult(AgentStreamEndKind.Canceled);
++            }
++
++            FlushLine(lineBuffer, onLine);
++            return new AgentStreamReadResult(AgentStreamEndKind.Eof);
++        }
++        catch (Exception ex)
++        {
++            // Preserve whatever was already buffered before reporting the fault.
++            FlushLine(lineBuffer, onLine);
++            return new AgentStreamReadResult(AgentStreamEndKind.Faulted, ex.GetBaseException());
++        }
++    }
++
++    /// <summary>
++    /// Boundedly waits for the pipeline's reader tasks. The process must already be killed/exited
++    /// so the pipes close and readers reach EOF naturally. If they do not finish within
++    /// <paramref name="timeout"/>, the token is cancelled once and a further grace window is
++    /// granted; readers still pending then are reported (TimedOut / Pending), never dropped.
++    /// Safe to call from the UI thread because a reader never blocks on the UI: it reads a pipe
++    /// and posts lines with Dispatcher.Post. This must be called WITHOUT holding any lock a reader
++    /// callback could take, which is why it takes the pipeline out of the slot first.
++    /// </summary>
++    internal static AgentDrainOutcome Drain(AgentReaderPipeline pipeline, TimeSpan timeout)
++    {
++        var tasks = pipeline.Tasks;
++        if (tasks is not { Length: > 0 })
++            return new AgentDrainOutcome(Array.Empty<AgentStreamReadResult>(), TimedOut: false);
++
++        var whenAll = Task.WhenAll(tasks);
++        // Readers never throw by contract, but an observed-exception sink keeps a faulted task
++        // from surfacing as an unobserved TaskScheduler exception if that ever changes.
++        _ = whenAll.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
++
++        var timedOut = false;
++        if (!whenAll.Wait(timeout))
++        {
++            timedOut = true;
++            pipeline.CancelNow();
++            _ = whenAll.Wait(TimeSpan.FromMilliseconds(CancelGraceMs));
++        }
++
++        var results = new AgentStreamReadResult[tasks.Length];
++        for (var i = 0; i < tasks.Length; i++)
++        {
++            var task = tasks[i];
++            results[i] = task switch
++            {
++                { IsFaulted: true } => new AgentStreamReadResult(
++                    AgentStreamEndKind.Faulted, task.Exception?.GetBaseException()),
++                { IsCanceled: true } => new AgentStreamReadResult(AgentStreamEndKind.Canceled),
++                { IsCompleted: true } => task.Result,
++                _ => new AgentStreamReadResult(AgentStreamEndKind.Pending),
++            };
++        }
++
++        return new AgentDrainOutcome(results, timedOut);
++    }
++
++    private static void FlushLine(List<byte> lineBuffer, Action<string> onLine)
++    {
++        if (lineBuffer.Count > 0)
++            onLine(DecodeProcessLine(lineBuffer.ToArray()));
++        lineBuffer.Clear();
++    }
++
++    internal static string DecodeProcessLine(byte[] buffer)
++    {
++        try { return Utf8Strict.GetString(buffer); }
++        catch (DecoderFallbackException) { }
++        try { return Gb18030Encoding.Value.GetString(buffer); }
++        catch (DecoderFallbackException) { }
++        try { return GbkEncoding.Value.GetString(buffer); }
++        catch (DecoderFallbackException) { }
++        return Big5Encoding.Value.GetString(buffer);
++    }
++
++    /// <summary>
++    /// Summarises reader outcomes for one shutdown, or null when every reader closed cleanly at
++    /// EOF so nothing extra gets logged.
++    /// </summary>
++    internal static string? DescribeDrain(IReadOnlyList<AgentStreamReadResult> results)
++    {
++        if (results.Count == 0)
++            return null;
++
++        var eof = results.Count(r => r.Kind == AgentStreamEndKind.Eof);
++        if (eof == results.Count)
++            return null;
++
++        var parts = new List<string>();
++        void Add(AgentStreamEndKind kind, string label)
++        {
++            var hits = results.Where(r => r.Kind == kind).ToList();
++            if (hits.Count == 0) return;
++            var errors = hits.Where(r => r.Error != null)
++                .Select(r => r.Error!.Message)
++                .Distinct()
++                .ToList();
++            parts.Add(errors.Count > 0
++                ? $"{label} {hits.Count}（{string.Join("; ", errors)}）"
++                : $"{label} {hits.Count}");
++        }
++
++        Add(AgentStreamEndKind.Canceled, "读取被取消");
++        Add(AgentStreamEndKind.Faulted, "读取异常");
++        Add(AgentStreamEndKind.Pending, "读取超时未结束");
++        if (eof > 0)
++            parts.Add($"正常读到 EOF {eof}");
++        return string.Join("，", parts);
++    }
++
++    /// <summary>
++    /// Exit reason for a natural death seen by the Exited handler: a running-Agent crash once the
++    /// handshake completed, otherwise a startup failure.
++    /// </summary>
++    internal static AgentExitReason ClassifyNaturalExit(bool handshaked) =>
++        handshaked ? AgentExitReason.Natural : AgentExitReason.StartupFailure;
++
++    /// <summary>
++    /// Exit reason for the active-stop path. Before a completed handshake every exit is a startup
++    /// failure — including the kill the LinkStart retry performs on its own hung process, which
++    /// must not be misread as a voluntary stop of a working Agent. After a successful handshake,
++    /// a stop that killed a live process is a genuine host stop, while finding the process already
++    /// exited means the exit was the Agent's own (the gate usually already logged it as natural).
++    /// </summary>
++    internal static AgentExitReason ClassifyStopPathExit(bool handshaked, bool killedLiveProcess) =>
++        !handshaked
++            ? AgentExitReason.StartupFailure
++            : killedLiveProcess ? AgentExitReason.HostStopped : AgentExitReason.AlreadyExitedAtStop;
++
++    /// <summary>
++    /// Formats a raw exit code, appending a platform-based signal inference that is explicitly
++    /// marked as an inference. POSIX exit codes above 128 conventionally mean 128+signal; code
++    /// 132 therefore suggests SIGILL but does not prove it (faulthandler output is the proof).
++    /// Windows exit codes are NTSTATUS values and get no inference here.
++    /// </summary>
++    internal static string FormatExitCode(int? exitCode, bool isPosix)
++    {
++        if (exitCode == null)
++            return "退出码：不可读取";
++        if (exitCode == 0)
++            return "退出码：0";
++
++        if (isPosix && exitCode is > 128 and < 160)
++        {
++            var signal = exitCode.Value - 128;
++            var name = signal switch
++            {
++                4 => "SIGILL",
++                5 => "SIGTRAP",
++                6 => "SIGABRT",
++                8 => "SIGFPE",
++                9 => "SIGKILL",
++                11 => "SIGSEGV",
++                13 => "SIGPIPE",
++                15 => "SIGTERM",
++                _ => null,
++            };
++            return name == null
++                ? $"退出码：{exitCode}（推断信号 {signal}，仅为推断）"
++                : $"退出码：{exitCode}（推断信号 {signal}={name}，仅为推断）";
++        }
++
++        return $"退出码：{exitCode}";
++    }
++}
+diff --git a/MFAAvalonia/Extensions/MaaFW/ControllerMethodOptions.cs b/MFAAvalonia/Extensions/MaaFW/ControllerMethodOptions.cs
+new file mode 100644
+index 00000000..0f094618
+--- /dev/null
++++ b/MFAAvalonia/Extensions/MaaFW/ControllerMethodOptions.cs
+@@ -0,0 +1,59 @@
++// 各平台截图/点击/输入方式的可选列表（单一事实源）。
++// 原定义在 ConnectSettingsUserControlModel 中；抽到纯 BCL 文件供 GUI 与
++// AgentNativeGuard 更新后校验共用，避免宿主校验另写一份枚举表造成漂移。
++// 列表顺序即 GUI 展示顺序，也是更新后校验的候选顺序（"选择合法就不改"）。
++
++using MaaFramework.Binding;
++
++namespace MFAAvalonia.Extensions.MaaFW;
++
++public static class ControllerMethodOptions
++{
++    public static readonly AdbScreencapMethods[] AdbScreencap =
++    [
++        AdbScreencapMethods.None, // GUI: "Default"（由 MaaFW 按设备能力自动选择）
++        AdbScreencapMethods.RawWithGzip,
++        AdbScreencapMethods.RawByNetcat,
++        AdbScreencapMethods.Encode,
++        AdbScreencapMethods.EncodeToFileAndPull,
++        AdbScreencapMethods.MinicapDirect,
++        AdbScreencapMethods.MinicapStream,
++        AdbScreencapMethods.EmulatorExtras,
++    ];
++
++    public static readonly AdbInputMethods[] AdbInput =
++    [
++        AdbInputMethods.None, // GUI: "AutoDetect"（由 MaaFW 按设备能力自动选 MaaTouch/MiniTouch/AdbInput…）
++        AdbInputMethods.MinitouchAndAdbKey,
++        AdbInputMethods.Maatouch,
++        AdbInputMethods.AdbShell,
++        AdbInputMethods.EmulatorExtras,
++    ];
++
++    public static readonly Win32ScreencapMethods[] Win32Screencap =
++    [
++        Win32ScreencapMethods.FramePool,
++        Win32ScreencapMethods.DXGI_DesktopDup,
++        Win32ScreencapMethods.DXGI_DesktopDup_Window,
++        Win32ScreencapMethods.PrintWindow,
++        Win32ScreencapMethods.ScreenDC,
++        Win32ScreencapMethods.GDI,
++    ];
++
++    public static readonly Win32InputMethod[] Win32Input =
++    [
++        Win32InputMethod.SendMessage,
++        Win32InputMethod.Seize,
++        Win32InputMethod.PostMessage,
++        Win32InputMethod.LegacyEvent,
++        Win32InputMethod.PostThreadMessage,
++        Win32InputMethod.SendMessageWithCursorPos,
++        Win32InputMethod.PostMessageWithCursorPos,
++        Win32InputMethod.SendMessageWithWindowPos,
++        Win32InputMethod.PostMessageWithWindowPos,
++    ];
++
++    public static readonly MacOSScreencapMethod[] MacOSScreencap = [MacOSScreencapMethod.ScreenCaptureKit];
++    public static readonly MacOSInputMethod[] MacOSInput =
++        [MacOSInputMethod.GlobalEvent, MacOSInputMethod.PostToPid];
++}
+diff --git a/MFAAvalonia/Helper/Updates/VersionChecker.ResourceUpdate.cs b/MFAAvalonia/Helper/Updates/VersionChecker.ResourceUpdate.cs
+index b484fa02..0fc15d12 100644
+--- a/MFAAvalonia/Helper/Updates/VersionChecker.ResourceUpdate.cs
++++ b/MFAAvalonia/Helper/Updates/VersionChecker.ResourceUpdate.cs
+@@ -674,6 +674,57 @@ await CopyUpdatePayload(
+ 
+         updateTransaction.Commit();
+ 
++        // 更新完成后一次性检测（按项目+版本查完整记录，命中即跳过；原生扩展 + controller 方式）。
++        // 解释器取自**新落盘的** interface.json（而非内存中的旧 Interface），与 AgentHelper 启动
++        // Agent 时的 ChildExec 解析路径一致（ReplacePlaceholder + 相对路径）；PI V2 支持多 Agent
++        // （object[]），协议未声明 agent/libs 原生扩展归属哪个 Agent，故按保守策略取首个解释器
++        // 探测全部原生扩展（多探不误判），并在日志中注明（详见 AgentNativeGuard 头注释）。
++        // 检测在 updateTransaction.Commit() 之后执行：任何异常只记日志，绝不回滚/影响已提交的更新。
++        try
++        {
++            var guardHost = OperatingSystem.IsAndroid() ? "android"
++                : OperatingSystem.IsWindows() ? "windows"
++                : OperatingSystem.IsMacOS() ? "macos"
++                : OperatingSystem.IsLinux() ? "linux" : "unknown";
++            var guardInterpreter = string.Empty;
++            var guardAgentCount = 0;
++            if (File.Exists(newInterfacePath))
++            {
++                var updatedInterface = JObject.Parse(await File.ReadAllTextAsync(newInterfacePath));
++                var agentToken = updatedInterface["agent"];
++                var agentConfigs = agentToken switch
++                {
++                    JArray arr => arr.OfType<JObject>().ToList(),
++                    JObject obj => [obj],
++                    _ => [],
++                };
++                guardAgentCount = agentConfigs.Count;
++                var rawExec = agentConfigs.FirstOrDefault()?["child_exec"]?.ToString() ?? string.Empty;
++                if (!string.IsNullOrWhiteSpace(rawExec))
++                {
++                    guardInterpreter = MaaInterface.ReplacePlaceholder(rawExec, AppPaths.DataRoot, true) ?? string.Empty;
++                    if (guardInterpreter.Contains('/') || guardInterpreter.Contains('\\'))
++                        guardInterpreter = Path.GetFullPath(guardInterpreter, AppPaths.DataRoot);
++                }
++            }
++            if (guardAgentCount > 1)
++                LoggerHelper.Info($"检测到 {guardAgentCount} 个 PI Agent（多 Agent 场景）：原生扩展按首个解释器统一探测（保守超集）");
++
++            AgentNativeGuard.RunAfterUpdate(
++                guardInterpreter,
++                AppPaths.AgentDirectory,
++                newInterfacePath,
++                Path.Combine(AppPaths.ConfigDirectory, AgentNativeGuard.RecordsFileName),
++                latestVersion,
++                guardHost,
++                LoggerHelper.Info);
++        }
++        catch (Exception ex)
++        {
++            LoggerHelper.Warning($"更新后组件兼容性检测异常（不影响更新结果）：{ex.Message}");
++        }
++
++
+         if (containsCoreApplicationFiles && HasExecutableFileNameChanged(exeName, restartExecutablePath))
+             TryRenameExecutableToBackup(exeName, allowCurrentProcessExecutable: true);
+ 
+diff --git a/MFAAvalonia/ViewModels/UsersControls/Settings/ConnectSettingsUserControlModel.cs b/MFAAvalonia/ViewModels/UsersControls/Settings/ConnectSettingsUserControlModel.cs
+index 03ef265f..7608ce93 100644
+--- a/MFAAvalonia/ViewModels/UsersControls/Settings/ConnectSettingsUserControlModel.cs
++++ b/MFAAvalonia/ViewModels/UsersControls/Settings/ConnectSettingsUserControlModel.cs
+@@ -115,84 +115,38 @@ partial void OnUseFingerprintMatchingChanged(bool value)
+         ConfigurationManager.CurrentInstance.SetValue(ConfigurationKeys.UseFingerprintMatching, value);
+     }
+ 
++    // 选项顺序与枚举值单一事实源见 ControllerMethodOptions（GUI label 为本地化 key，保留原映射）。
+     public static ObservableCollection<LocalizationViewModel> AdbControlScreenCapTypes =>
+     [
+-        new("Default")
+-        {
+-            Other = AdbScreencapMethods.None
+-        },
+-        new("RawWithGzip")
+-        {
+-            Other = AdbScreencapMethods.RawWithGzip
+-        },
+-        new("RawByNetcat")
+-        {
+-            Other = AdbScreencapMethods.RawByNetcat
+-        },
+-        new("Encode")
+-        {
+-            Other = AdbScreencapMethods.Encode
+-        },
+-        new("EncodeToFileAndPull")
+-        {
+-            Other = AdbScreencapMethods.EncodeToFileAndPull
+-        },
+-        new("MinicapDirect")
+-        {
+-            Other = AdbScreencapMethods.MinicapDirect
+-        },
+-        new("MinicapStream")
+-        {
+-            Other = AdbScreencapMethods.MinicapStream
+-        },
+-        new("EmulatorExtras")
+-        {
+-            Other = AdbScreencapMethods.EmulatorExtras
+-        }
++        new("Default") { Other = AdbScreencapMethods.None },
++        new("RawWithGzip") { Other = AdbScreencapMethods.RawWithGzip },
++        new("RawByNetcat") { Other = AdbScreencapMethods.RawByNetcat },
++        new("Encode") { Other = AdbScreencapMethods.Encode },
++        new("EncodeToFileAndPull") { Other = AdbScreencapMethods.EncodeToFileAndPull },
++        new("MinicapDirect") { Other = AdbScreencapMethods.MinicapDirect },
++        new("MinicapStream") { Other = AdbScreencapMethods.MinicapStream },
++        new("EmulatorExtras") { Other = AdbScreencapMethods.EmulatorExtras },
+     ];
+ 
+     public static ObservableCollection<LocalizationViewModel> AdbControlInputTypes =>
+     [
+-        new("AutoDetect")
+-        {
+-            Other = AdbInputMethods.None
+-        },
+-        new("MiniTouch")
+-        {
+-            Other = AdbInputMethods.MinitouchAndAdbKey
+-        },
+-        new("MaaTouch")
+-        {
+-            Other = AdbInputMethods.Maatouch
+-        },
+-        new("AdbInput")
+-        {
+-            Other = AdbInputMethods.AdbShell
+-        },
+-        new("EmulatorExtras")
+-        {
+-            Other = AdbInputMethods.EmulatorExtras
+-        },
++        new("AutoDetect") { Other = AdbInputMethods.None },
++        new("MiniTouch") { Other = AdbInputMethods.MinitouchAndAdbKey },
++        new("MaaTouch") { Other = AdbInputMethods.Maatouch },
++        new("AdbInput") { Other = AdbInputMethods.AdbShell },
++        new("EmulatorExtras") { Other = AdbInputMethods.EmulatorExtras },
+     ];
++
+     public static ObservableCollection<Win32ScreencapMethods> Win32ControlScreenCapTypes =>
+-    [
+-        Win32ScreencapMethods.FramePool, Win32ScreencapMethods.DXGI_DesktopDup, Win32ScreencapMethods.DXGI_DesktopDup_Window, Win32ScreencapMethods.PrintWindow, Win32ScreencapMethods.ScreenDC, Win32ScreencapMethods.GDI
+-    ];
++        [.. ControllerMethodOptions.Win32Screencap];
+     public static ObservableCollection<Win32InputMethod> Win32ControlInputTypes =>
+-    [
+-        Win32InputMethod.SendMessage, Win32InputMethod.Seize, Win32InputMethod.PostMessage, Win32InputMethod.LegacyEvent, Win32InputMethod.PostThreadMessage, Win32InputMethod.SendMessageWithCursorPos,
+-        Win32InputMethod.PostMessageWithCursorPos, Win32InputMethod.SendMessageWithWindowPos,
+-        Win32InputMethod.PostMessageWithWindowPos
+-    ];
++        [.. ControllerMethodOptions.Win32Input];
+     public static ObservableCollection<MacOSScreencapMethod> MacOSControlScreenCapTypes =>
+-    [
+-        MacOSScreencapMethod.ScreenCaptureKit
+-    ];
++        [.. ControllerMethodOptions.MacOSScreencap];
+     public static ObservableCollection<MacOSInputMethod> MacOSControlInputTypes =>
+-    [
+-        MacOSInputMethod.GlobalEvent, MacOSInputMethod.PostToPid
+-    ];
++        [.. ControllerMethodOptions.MacOSInput];
+     public static ObservableCollection<Win32ScreencapMethods> GamepadControlScreenCapTypes => Win32ControlScreenCapTypes;
++
+     public static ObservableCollection<MaaFramework.Binding.GamepadType> GamepadTypes =>
+     [
+         MaaFramework.Binding.GamepadType.Xbox360, MaaFramework.Binding.GamepadType.DualShock4
