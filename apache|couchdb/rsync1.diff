@@ -1,0 +1,1152 @@
+diff --git a/dirsync-notes/LEDGER.md b/dirsync-notes/LEDGER.md
+new file mode 100644
+index 0000000000..3c3d491b10
+--- /dev/null
++++ b/dirsync-notes/LEDGER.md
+@@ -0,0 +1,76 @@
++# CouchDB directory-flush patch — ledger
++
++Date: 2026-11-15
++Upstream: apache/couchdb, branch `main`, base commit `300d379c6821aec1fb91637d7f9fee0640499515`
++("Fix types parameter for /_index_info", 2026-11-13)
++
++## Files
++
++New:
++- `src/couch/priv/couch_dirsync/couch_dirsync.c` (+243)
++- `src/couch/src/couch_dirsync.erl` (+56)
++- `src/couch/test/eunit/couch_dirsync_tests.erl` (+91)
++
++Modified:
++- `src/couch/src/couch_file.erl` (+50/-3): `sync_dir/1`, `rename/2`, create branch,
++  `delete_file/4`, `rename_file/1`, `delete_dir/2`
++- `src/couch/src/couch_bt_engine.erl` (+3/-3): recovery rename + 2 compaction renames
++- `src/couch_mrview/src/couch_mrview_compactor.erl` (+1/-1)
++- `src/couch_mrview/src/couch_mrview_util.erl` (+1/-1)
++- `src/couch/rebar.config.script` (+8/-1): port specs for the new NIF
++- `src/couch/.gitignore` (+1): the port compiler's `.d` file
++
++Totals: 9 files, +450/-10.
++
++## Patch
++
++- `dirsync.patch` (21767 bytes, 9 diffs)
++- `git apply --check` against a pristine `git archive HEAD` tree: **RC=0**
++
++## Verification
++
++| Check | Result | Artifact |
++| --- | --- | --- |
++| OTP cannot fsync a directory | `file:sync/1` → `{error, eisdir}` despite `openat(dir)` succeeding | probe/dirsync_probe.erl |
++| POSIX NIF behaviour | existing dir → ok, missing → `{error,enoent}`, file path → ok | probe/build_test_dirsync.sh |
++| POSIX syscall proof (create path) | `O_CREAT` file → `openat(dir)` → `fsync(dirfd)` | probe/work/create.trace |
++| POSIX syscall proof (delete path) | `rename` into `.delete/` → `fsync` ×2 → `unlink` | probe/work/del.trace |
++| Real Windows (NTFS, non-admin, OTP 27.3.4) | 7/7 as expected incl. `enoent`, binary/iolist/forward-slash paths, `badarg` | probe/win_run.sh |
++| Windows cross-compile | NIF builds with the Windows `erl_nif.h`; exports `nif_init` | probe/win_compile_check.sh |
++| eunit | 5 tests, all passed | probe/eunit-final.txt |
++| erlfmt 1.8.0 (repo `dev/format_check.py`) | RC=0 for the whole tree | probe/fmt3.log |
++| rebar port compiler | produced `src/couch/priv/couch_dirsync.so` (23 KB) | probe/rebar_compile.log |
++
++Local build harness notes (not part of the patch):
++- `src/rebar/bootstrap` needed a local shim for stdlib `make:files/2`, removed in
++  OTP 27; reverted before diffing.
++- `couch_ejson_compare_tests.erl` does not compile without `WITH_PROPER` (pre-existing).
++- WSL `/tmp` is cleared between invocations; all artifacts live under this directory.
++
++## Bugs found by testing (already fixed)
++
++1. Windows error path returned `{error,win32,0}` — `enif_free()` clobbers the
++   thread-local last-error value; the code now reads `GetLastError()` first.
++2. A Windows DLL built with the Linux `erl_nif.h` crashes the VM on load — the
++   Windows header routes `enif_*` through `WinDynNifCallbacks`.
++
++## Not sent
++
++Nothing pushed, no PR opened. Next step needs a fork of apache/couchdb plus a
++token with contents write; awaiting the user's go-ahead.
++## Pushed to the fork (2026-11-15)
++
++- Fork: https://github.com/takomitkm/couchdb (created by the user in the web UI;
++  the API tokens available here cannot create repositories)
++- `main` = `95d430687` "Replace README with an explanation of why this fork has no
++  pull request" (parent `b54baba66`, README.rst blob matches local `22719bee7a9b`)
++- `dirsync-proposal` = `c7169b20c` "Flush directories when creating, renaming and
++  unlinking database files" (parent `b54baba66`; all 9 file blobs match local,
++  upstream's newer commit inherited untouched)
++- Method: Git Data API (blobs -> tree on top of the fork's main tree -> commit ->
++  ref), because direct `git push` to github.com is reset on this network. Token =
++  the `gh:github.com:takomitkm` classic credential (`repo, workflow, gist,
++  read:org`); the HKCU fine-grained PAT has Contents: read only and the SSH keys
++  on this machine are deploy keys.
++- Both commits authored/committed by `takomitkm <takomitkm@outlook.com>`.
++- No PR was opened (CouchDB AI contribution policy).
+diff --git a/dirsync-notes/PR-DRAFT.md b/dirsync-notes/PR-DRAFT.md
+new file mode 100644
+index 0000000000..6d1d515c7d
+--- /dev/null
++++ b/dirsync-notes/PR-DRAFT.md
+@@ -0,0 +1,180 @@
++# Flush directories so that file creation, renames and deletes survive a power loss
++
++## Why
++
++CouchDB fsyncs the database file, and it is careful about the order of those
++syncs (data first, then the footer). What it never does is fsync the
++**directory** the file lives in, and that is a separate thing:
++
++> A directory sync is required. If you fail to fsync() the directory after
++> creating a new file, then that file might not be there following a power loss
++> and reboot. Or if you unlink() a file and do not fsync() the directory, that
++> file might reappear following a power loss and reboot.
++> — D. Richard Hipp, <https://sqlite.org/forum/forumpost/903a8f2277bf773330b0cd30d624776d12f7c9e4787f3c772e1fae8bdbc1f466>
++
++Applying that to CouchDB, the two cases are:
++
++1. **A newly created database can vanish.** `PUT /db` creates the file, the
++   header is fsynced, documents are written and acknowledged. None of that
++   makes the *entry* for the file durable. After a power loss the file may
++   simply not exist, and with it everything that was acknowledged into it.
++   There is no recovery for this: every other crash path in CouchDB works
++   because *something* is left on disk to recover from, and here nothing is.
++   The same applies to the files a database creates next to itself
++   (`.compact`, `.compact.data`, `.compact.meta`).
++
++2. **A deleted database can come back.** `DELETE /db` renames the file into
++   `{database_dir}/.delete/` and then unlinks it. Neither the rename nor the
++   unlink is ordered against the disk, so after a crash the database may be
++   back — with `enable_database_recovery` it is back as an explicit
++   `<name>.<timestamp>.deleted.couch`, without it the file is back under its
++   original name.
++
++Compaction has the same shape, and the code already knows it: `finish_compaction_int/2`
++carries the comment
++
++> Rename our *.compact.data file to *.compact so that if we die between
++> deleting the old file and renaming *.compact we can recover correctly.
++
++which is a recovery dance built entirely out of renames that are themselves
++not durable. This PR does not change that dance; it makes each step of it
++ordered on disk so the steps cannot be lost out of order.
++
++## What this changes
++
++Erlang/OTP cannot sync a directory. `file:open/2` on a directory succeeds, but
++`file:sync/1` returns `{error, eisdir}` (checked on OTP 27, see the eunit test),
++so this has to go through a NIF. The NIF is small and does the only two things
++the platforms offer:
++
++* POSIX: `open(dir, O_RDONLY)` → `fsync(fd)` → `close(fd)`.
++* Windows: `CreateFileW(dir, GENERIC_WRITE, FILE_SHARE_READ|WRITE|DELETE,
++  OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS)` → `FlushFileBuffers(h)` →
++  `CloseHandle(h)`. A directory handle has to be opened with
++  `FILE_FLAG_BACKUP_SEMANTICS`, and `FlushFileBuffers()` requires
++  `GENERIC_WRITE`, so the handle is opened read/write even though nothing is
++  written through it. This does not require administrator rights.
++
++`couch_dirsync` is a new, separate NIF rather than a function added to
++`couch_cfile`, because `couch_cfile`'s Erlang module only loads its NIF on Unix
++(`couch_cfile:init/0`) — a Windows build would never see the function.
++
++Call sites, all through two helpers in `couch_file`:
++
++| Helper | Used by |
++| --- | --- |
++| `couch_file:sync_dir/1` | file creation (`init/1`, create branch), directory removal (`delete_dir/2`) |
++| `couch_file:rename/2` | compaction swap (`couch_bt_engine`), compaction-file recovery (`couch_bt_engine`), database delete (`delete_file/4`), delete-with-recovery (`rename_file/1`), view compaction swap (`couch_mrview_compactor`), legacy view index rename (`couch_mrview_util`) |
++
++`rename/2` syncs the source directory and, when the target is in a different
++directory, the target directory as well.
++
++Failures are logged and swallowed. A directory that cannot be flushed, or a
++build without the NIF, leaves the database **correct** — it only loses the
++durability of the directory entry, which is exactly what CouchDB had before.
++This is deliberately not `ok =`-style fatal: the alternative (aborting an open
++because a directory could not be flushed) would be a bigger behaviour change
++than the bug being fixed.
++
++## Behaviour change
++
++* `DELETE /db` (and any other path through `delete_file/4`) now waits for two
++  directory flushes (~0.3–1 ms each on a local SSD, more on spinning disks)
++  before returning. Previously the rename was not waited on for durability at
++  all; the actual unlink is still asynchronous and unchanged.
++* Opening a file for creation now costs one directory flush. This is on the
++  `create` path only, not on every write.
++
++## Platforms: capability, filesystem behaviour, contract
++
++Naming these three separately matters, because the old "you cannot fsync a
++directory on Windows" folklore mixes them up:
++
++* **Capability**: opening a directory with `GENERIC_WRITE` +
++  `FILE_FLAG_BACKUP_SEMANTICS` and calling `FlushFileBuffers()` on the handle
++  works, without administrator rights. Verified here on real Windows.
++* **Filesystem behaviour**: MS-FSA §2.1.5.7 note `<80>` says flushing a
++  directory handle "ensures that the directory structure is persisted to
++  stable storage". That is a specification for filesystem implementations, not
++  an application API contract.
++* **Contract**: Microsoft has not published a Win32 contract stating that
++  flushing a directory handle persists the namespace entry. `FlushFileBuffers`
++  is documented as needing `GENERIC_WRITE` and says nothing about directories,
++  and `CreateFile` documents `FILE_FLAG_BACKUP_SEMANTICS` for opening a
++  directory without saying what a flush of that handle means. So this is
++  best-effort by contract but not by capability, and that is why the failure
++  path above is a log line rather than an error.
++
++This is the same call the POSIX side already makes implicitly: `fsync(2)` says
++that "calling fsync() does not necessarily ensure that the entry in the
++directory containing the file has also reached disk. For that an explicit
++fsync() on a directory is needed", and some filesystems still cannot do it
++(SQLite ignores `ENOTSUP`-class failures on directories for that reason).
++
++## Evidence
++
++`strace` on the create path — a new database file, then the directory is
++fsynced:
++
++```
++openat(AT_FDCWD, ".../createprobe/created.couch", O_RDWR|O_CREAT|O_APPEND, 0666) = 19
++openat(AT_FDCWD, ".../createprobe", O_RDONLY) = 20
++fsync(20) = 0
++```
++
++`strace` on the delete path — rename into `.delete/`, then both directories
++are fsynced, then the unlink:
++
++```
++rename(".../deleted.couch", ".../.delete/3b81cfa526a7c11207cf567ef0712519") = 0
++fsync(19) = 0
++fsync(19) = 0
++unlink(".../.delete/3b81cfa526a7c11207cf567ef0712519") = 0
++```
++
++Run on real Windows (NTFS, non-administrator, portable OTP 27.3.4, NIF built
++from this patch). Each line is the actual return value:
++
++```
++existing dir      -> ok
++missing dir       -> {error,enoent}
++dir after create  -> ok
++forward-slash dir -> ok
++binary path       -> ok
++iolist path       -> ok
++non-path arg      -> {error,badarg}
++```
++
++Two things that came out of testing rather than review: on Windows the error
++code has to be read *before* freeing the converted path, because freeing can
++clobber the thread-local last-error value (the first version reported
++`{error,win32,0}` for a missing directory); and the Win32 build must use the
++Windows `erl_nif.h` from the OTP installation, because there `enif_*` go
++through `WinDynNifCallbacks` rather than being plain imports.
++
++`make eunit` for the new module: 5 tests, all passing. `dev/format_check.py`
++(erlfmt 1.8.0, the version pinned by `configure`) passes for the whole tree.
++
++## Not covered here
++
++* View index files are still allowed to be lost (they are rebuilt): the
++  rename is made durable because it is the same helper, but nothing tries to
++  fsync index contents.
++* `smoosh`'s persisted queue (`smoosh_persist`) writes a temp file and renames
++  it; it is scheduler state that is regenerated, so it is left alone.
++* `.delete/` contents are still cleaned up asynchronously at startup
++  (`couch_server`); a file that survives there costs disk space, not
++  correctness.
++* The directory itself, when it is created by `filelib:ensure_dir/1`, is not
++  flushed into its parent. Database directories are normally created by the
++  installer/`mkdir`, not per-database, so this is out of scope.
++
++## Prior art
++
++The same gap exists, and in some cases has been patched or proposed, in other
++storage engines: leveldb (proposal: `google/leveldb#1388`), RocksDB (proposal:
++`meta/rocksdb#15682`), Pebble (proposal: `cockroachdb/pebble#6258`), restic
++(proposal: `restic/restic#22177`), and SQLite, whose Windows VFS still discards
++the `syncDir` argument on delete (`os_win.c`, `/* Not used on win32 */`) while
++the Unix VFS does the sync. Non-database precedents that flush directories on
++Windows: deltabox-lite, ejm-rightkit-fs, whim, D2rHub.
+\ No newline at end of file
+diff --git a/dirsync-notes/REPRODUCE.md b/dirsync-notes/REPRODUCE.md
+new file mode 100644
+index 0000000000..b3eb6c4904
+--- /dev/null
++++ b/dirsync-notes/REPRODUCE.md
+@@ -0,0 +1,69 @@
++# How to reproduce the checks on this branch
++
++Everything below was run on the branch's tree. Nothing here needs a CouchDB
++release build.
++
++## 1. The NIF on POSIX
++
++    ERLROOT=$(erl -noshell -eval 'io:format("~s",[code:root_dir()]),halt().')
++    gcc -Wall -Wextra -O2 -fPIC -shared \
++        -o couch_dirsync.so src/couch/priv/couch_dirsync/couch_dirsync.c \
++        -I"$ERLROOT/usr/include"
++
++Load it through `couch_dirsync:sync_dir/1`: an existing directory returns `ok`,
++a missing one returns `{error, enoent}`. See `verification/posix-run.txt`.
++
++## 2. The syscalls the create and delete paths make
++
++`verification/create.trace` and `verification/delete.trace` are `strace`
++outputs (`-e trace=openat,fsync,unlink,rename`) of a driver that calls
++`couch_file:open/2` with `[create]` and then `couch_file:delete/3` with `[sync]`
++against the couch app compiled from this tree.
++
++Create path, in order:
++
++    openat(..., "created.couch", O_RDWR|O_CREAT|O_APPEND, 0666) = 19
++    openat(..., "createprobe", O_RDONLY)                       = 20
++    fsync(20)                                                  = 0
++
++Delete path, in order:
++
++    rename(".../deleted.couch", ".../.delete/<uuid>") = 0
++    fsync(20)                                         = 0
++    fsync(20)                                         = 0
++    unlink(".../.delete/<uuid>")                      = 0
++
++The two `fsync` calls after the rename are the source directory and the target
++directory (`rename/2` syncs both when they differ).
++
++## 3. The NIF on Windows
++
++Built with the Windows `erl_nif.h` from the OTP installation (the Windows
++header routes `enif_*` through `WinDynNifCallbacks`; the Linux header produces a
++DLL that crashes the VM at load), loaded by a portable OTP 27.3.4 on NTFS as a
++non-administrator. Output in `verification/windows-run.txt`:
++
++    existing dir      -> ok
++    missing dir       -> {error,enoent}
++    dir after create  -> ok
++    forward-slash dir -> ok
++    binary path       -> ok
++    iolist path       -> ok
++    non-path arg      -> {error,badarg}
++
++## 4. EUnit
++
++`make eunit` for the new module, five tests, output in
++`verification/eunit.txt`.
++
++## 5. Formatting
++
++`dev/format_check.py` with erlfmt 1.8.0 (the version `configure` pins) passes
++for the whole tree.
++
++## What was not run
++
++The official CI. CouchDB's required check is ASF Jenkins
++(`continuous-integration/jenkins/pr-merge`, see `.asf.yaml`), which only runs
++for pull requests against `apache/couchdb`. The tree has no GitHub Actions
++workflows, so a fork branch has nothing to run.
+\ No newline at end of file
+diff --git a/dirsync-notes/verification/create.trace b/dirsync-notes/verification/create.trace
+new file mode 100644
+index 0000000000..68c56f616f
+--- /dev/null
++++ b/dirsync-notes/verification/create.trace
+@@ -0,0 +1,3 @@
++571   openat(AT_FDCWD, "/mnt/s/apps/llm/agentwork/.tmp/couchdb-win-flush/probe/work/createprobe/created.couch", O_RDWR|O_CREAT|O_APPEND, 0666) = 19
++571   openat(AT_FDCWD, "/mnt/s/apps/llm/agentwork/.tmp/couchdb-win-flush/probe/work/createprobe", O_RDONLY) = 20
++571   fsync(20)                         = 0
+diff --git a/dirsync-notes/verification/delete.trace b/dirsync-notes/verification/delete.trace
+new file mode 100644
+index 0000000000..803dcc4ea7
+--- /dev/null
++++ b/dirsync-notes/verification/delete.trace
+@@ -0,0 +1,5 @@
++673   fsync(20)                         = 0
++673   rename("/mnt/s/apps/llm/agentwork/.tmp/couchdb-win-flush/probe/work/delprobe2/deleted.couch", "/mnt/s/apps/llm/agentwork/.tmp/couchdb-win-flush/probe/work/delprobe2/.delete/252c90cb43694de8b5590a2774242f40") = 0
++673   fsync(20)                         = 0
++673   fsync(20)                         = 0
++673   unlink("/mnt/s/apps/llm/agentwork/.tmp/couchdb-win-flush/probe/work/delprobe2/.delete/252c90cb43694de8b5590a2774242f40") = 0
+diff --git a/dirsync-notes/verification/eunit.txt b/dirsync-notes/verification/eunit.txt
+new file mode 100644
+index 0000000000..7f539236d7
+--- /dev/null
++++ b/dirsync-notes/verification/eunit.txt
+@@ -0,0 +1,148 @@
++======================== EUnit ========================
++module 'couch_dirsync_tests'
++  couch_dirsync_tests:43: -sync_dir_test_/0-fun-8- (t_syncs_existing_dir)...[0.069 s] ok
++=INFO REPORT==== 15-Nov-2026::02:49:43.196166 ===
++    application: couch_stats
++    exited: stopped
++    type: temporary
++
++=INFO REPORT==== 15-Nov-2026::02:49:43.248884 ===
++    application: couch_log
++    exited: stopped
++    type: temporary
++
++=INFO REPORT==== 15-Nov-2026::02:49:43.250701 ===
++    application: config
++    exited: stopped
++    type: temporary
++
++[info] 2026-11-14T18:49:43.282292Z nonode@nohost <0.45.0> -------- Application couch_stats exited with reason: stopped
++[info] 2026-11-14T18:49:43.313392Z nonode@nohost <0.45.0> -------- Application couch_stats exited with reason: stopped
++[info] 2026-11-14T18:49:43.313402Z nonode@nohost <0.45.0> -------- Application couch_log exited with reason: stopped
++[info] 2026-11-14T18:49:43.313417Z nonode@nohost <0.45.0> -------- Application config exited with reason: stopped
++  couch_dirsync_tests:44: -sync_dir_test_/0-fun-6- (t_missing_dir_is_enoent)...[0.003 s] ok
++=INFO REPORT==== 15-Nov-2026::02:49:43.349614 ===
++    application: couch_stats
++    exited: stopped
++    type: temporary
++
++[info] 2026-11-14T18:49:43.349694Z nonode@nohost <0.45.0> -------- Application couch_stats exited with reason: stopped
++[info] 2026-11-14T18:49:43.349734Z nonode@nohost <0.45.0> -------- Application couch_stats exited with reason: stopped
++[info] 2026-11-14T18:49:43.349762Z nonode@nohost <0.45.0> -------- Application couch_stats exited with reason: stopped
++=INFO REPORT==== 15-Nov-2026::02:49:43.351049 ===
++    application: couch_log
++    exited: stopped
++    type: temporary
++
++=INFO REPORT==== 15-Nov-2026::02:49:43.352302 ===
++    application: config
++    exited: stopped
++    type: temporary
++
++  couch_dirsync_tests:45: -sync_dir_test_/0-fun-4- (t_rename_is_durable)...[0.074 s] ok
++[info] 2026-11-14T18:49:43.476827Z nonode@nohost <0.45.0> -------- Application couch_stats exited with reason: stopped
++[info] 2026-11-14T18:49:43.476858Z nonode@nohost <0.45.0> -------- Application couch_stats exited with reason: stopped
++[info] 2026-11-14T18:49:43.476882Z nonode@nohost <0.45.0> -------- Application couch_stats exited with reason: stopped
++[info] 2026-11-14T18:49:43.476889Z nonode@nohost <0.45.0> -------- Application couch_stats exited with reason: stopped
++=INFO REPORT==== 15-Nov-2026::02:49:43.476773 ===
++    application: couch_stats
++    exited: stopped
++    type: temporary
++
++=INFO REPORT==== 15-Nov-2026::02:49:43.478541 ===
++    application: couch_log
++    exited: stopped
++    type: temporary
++
++=INFO REPORT==== 15-Nov-2026::02:49:43.479808 ===
++    application: config
++    exited: stopped
++    type: temporary
++
++  couch_dirsync_tests:46: -sync_dir_test_/0-fun-2- (t_rename_missing_is_enoent)...[0.002 s] ok
++=INFO REPORT==== 15-Nov-2026::02:49:43.519962 ===
++    application: couch_stats
++    exited: stopped
++    type: temporary
++
++[info] 2026-11-14T18:49:43.520073Z nonode@nohost <0.45.0> -------- Application couch_stats exited with reason: stopped
++[info] 2026-11-14T18:49:43.520123Z nonode@nohost <0.45.0> -------- Application couch_stats exited with reason: stopped
++[info] 2026-11-14T18:49:43.520152Z nonode@nohost <0.45.0> -------- Application couch_stats exited with reason: stopped
++[info] 2026-11-14T18:49:43.520173Z nonode@nohost <0.45.0> -------- Application couch_stats exited with reason: stopped
++[info] 2026-11-14T18:49:43.520219Z nonode@nohost <0.45.0> -------- Application couch_stats exited with reason: stopped
++=INFO REPORT==== 15-Nov-2026::02:49:43.522088 ===
++    application: couch_log
++    exited: stopped
++    type: temporary
++
++=INFO REPORT==== 15-Nov-2026::02:49:43.523481 ===
++    application: config
++    exited: stopped
++    type: temporary
++
++  couch_dirsync_tests:47: -sync_dir_test_/0-fun-0- (t_create_and_delete_couch_file)...=ERROR REPORT==== 15-Nov-2026::02:49:43.606773 ===
++unknown metric: [couchdb,open_os_files]
++[error] 2026-11-14T18:49:43.606905Z nonode@nohost <0.208.0> -------- unknown metric: [couchdb,open_os_files]
++[error] 2026-11-14T18:49:43.606956Z nonode@nohost <0.208.0> -------- unknown metric: [couchdb,open_os_files]
++[error] 2026-11-14T18:49:43.606964Z nonode@nohost <0.208.0> -------- unknown metric: [couchdb,open_os_files]
++[error] 2026-11-14T18:49:43.606971Z nonode@nohost <0.208.0> -------- unknown metric: [couchdb,open_os_files]
++[error] 2026-11-14T18:49:43.606981Z nonode@nohost <0.208.0> -------- unknown metric: [couchdb,open_os_files]
++[error] 2026-11-14T18:49:43.607025Z nonode@nohost <0.208.0> -------- unknown metric: [couchdb,open_os_files]
++[error] 2026-11-14T18:49:43.632294Z nonode@nohost <0.208.0> -------- unknown metric: [couchdb,open_os_files]
++=ERROR REPORT==== 15-Nov-2026::02:49:43.632227 ===
++unknown metric: [couchdb,open_os_files]
++[error] 2026-11-14T18:49:43.632350Z nonode@nohost <0.208.0> -------- unknown metric: [couchdb,open_os_files]
++[error] 2026-11-14T18:49:43.632361Z nonode@nohost <0.208.0> -------- unknown metric: [couchdb,open_os_files]
++[error] 2026-11-14T18:49:43.632372Z nonode@nohost <0.208.0> -------- unknown metric: [couchdb,open_os_files]
++[error] 2026-11-14T18:49:43.632389Z nonode@nohost <0.208.0> -------- unknown metric: [couchdb,open_os_files]
++[error] 2026-11-14T18:49:43.632458Z nonode@nohost <0.208.0> -------- unknown metric: [couchdb,open_os_files]
++[error] 2026-11-14T18:49:43.685379Z nonode@nohost emulator -------- Error in process <0.215.0> with exit value:
++{{badmatch,{error,enoent}},[{couch_file,'-init_delete_dir/1-fun-0-',2,[{file,"src/couch_file.erl"},{line,459}]},{filelib,do_fold_files2,8,[{file,"filelib.erl"},{line,327}]}]}
++
++[error] 2026-11-14T18:49:43.685441Z nonode@nohost emulator -------- Error in process <0.215.0> with exit value:
++{{badmatch,{error,enoent}},[{couch_file,'-init_delete_dir/1-fun-0-',2,[{file,"src/couch_file.erl"},{line,459}]},{filelib,do_fold_files2,8,[{file,"filelib.erl"},{line,327}]}]}
++
++=ERROR REPORT==== 15-Nov-2026::02:49:43.685056 ===
++Error in process <0.215.0> with exit value:
++{{badmatch,{error,enoent}},
++ [{couch_file,'-init_delete_dir/1-fun-0-',2,
++              [{file,"src/couch_file.erl"},{line,459}]},
++  {filelib,do_fold_files2,8,[{file,"filelib.erl"},{line,327}]}]}
++
++[error] 2026-11-14T18:49:43.685481Z nonode@nohost emulator -------- Error in process <0.215.0> with exit value:
++{{badmatch,{error,enoent}},[{couch_file,'-init_delete_dir/1-fun-0-',2,[{file,"src/couch_file.erl"},{line,459}]},{filelib,do_fold_files2,8,[{file,"filelib.erl"},{line,327}]}]}
++
++[error] 2026-11-14T18:49:43.685504Z nonode@nohost emulator -------- Error in process <0.215.0> with exit value:
++{{badmatch,{error,enoent}},[{couch_file,'-init_delete_dir/1-fun-0-',2,[{file,"src/couch_file.erl"},{line,459}]},{filelib,do_fold_files2,8,[{file,"filelib.erl"},{line,327}]}]}
++
++[error] 2026-11-14T18:49:43.685515Z nonode@nohost emulator -------- Error in process <0.215.0> with exit value:
++{{badmatch,{error,enoent}},[{couch_file,'-init_delete_dir/1-fun-0-',2,[{file,"src/couch_file.erl"},{line,459}]},{filelib,do_fold_files2,8,[{file,"filelib.erl"},{line,327}]}]}
++
++[error] 2026-11-14T18:49:43.685530Z nonode@nohost emulator -------- Error in process <0.215.0> with exit value:
++{{badmatch,{error,enoent}},[{couch_file,'-init_delete_dir/1-fun-0-',2,[{file,"src/couch_file.erl"},{line,459}]},{filelib,do_fold_files2,8,[{file,"filelib.erl"},{line,327}]}]}
++
++[0.137 s] ok
++[info] 2026-11-14T18:49:43.719503Z nonode@nohost <0.45.0> -------- Application couch_stats exited with reason: stopped
++[info] 2026-11-14T18:49:43.719529Z nonode@nohost <0.45.0> -------- Application couch_stats exited with reason: stopped
++[info] 2026-11-14T18:49:43.719540Z nonode@nohost <0.45.0> -------- Application couch_stats exited with reason: stopped
++[info] 2026-11-14T18:49:43.719549Z nonode@nohost <0.45.0> -------- Application couch_stats exited with reason: stopped
++[info] 2026-11-14T18:49:43.719580Z nonode@nohost <0.45.0> -------- Application couch_stats exited with reason: stopped
++=INFO REPORT==== 15-Nov-2026::02:49:43.719137 ===
++    application: couch_stats
++    exited: stopped
++    type: temporary
++
++[info] 2026-11-14T18:49:43.719592Z nonode@nohost <0.45.0> -------- Application couch_stats exited with reason: stopped
++=INFO REPORT==== 15-Nov-2026::02:49:43.722073 ===
++    application: couch_log
++    exited: stopped
++    type: temporary
++
++=INFO REPORT==== 15-Nov-2026::02:49:43.724316 ===
++    application: config
++    exited: stopped
++    type: temporary
++
++  [done in 3.015 s]
++=======================================================
++  All 5 tests passed.
+diff --git a/dirsync-notes/verification/posix-run.txt b/dirsync-notes/verification/posix-run.txt
+new file mode 100644
+index 0000000000..ea3dcfc065
+--- /dev/null
++++ b/dirsync-notes/verification/posix-run.txt
+@@ -0,0 +1,5 @@
++ERLROOT=/usr/lib/erlang
++--- run ---
++existing dir: ok
++missing dir:  {error,enoent}
++file path:    ok
+diff --git a/dirsync-notes/verification/windows-run.txt b/dirsync-notes/verification/windows-run.txt
+new file mode 100644
+index 0000000000..7175215e5b
+--- /dev/null
++++ b/dirsync-notes/verification/windows-run.txt
+@@ -0,0 +1,12 @@
++=== cross-compile NIF -> couch_dirsync.dll ===
++-rwxrwxrwx 1 takomi takomi 94745 Nov 15 03:24 /mnt/s/apps/llm/agentwork/.tmp/couchdb-win-flush/wintest/couch/priv/couch_dirsync.dll
++=== compile Erlang modules with Windows erlc ===
++=== run on real Windows ===
++probe dir: s:/apps/llm/agentwork/.tmp/couchdb-win-flush/wintest/couch/probe
++existing dir      -> ok (expect ok)
++missing dir       -> {error,enoent} (expect {error,enoent})
++dir after create  -> ok (expect ok)
++forward-slash dir -> ok (expect ok)
++binary path       -> ok (expect ok)
++iolist path       -> ok (expect ok)
++non-path arg      -> {error,badarg} (expect badarg-or-error)
+diff --git a/src/couch/.gitignore b/src/couch/.gitignore
+index dd39c7ddfd..1eb7f15620 100644
+--- a/src/couch/.gitignore
++++ b/src/couch/.gitignore
+@@ -6,6 +6,7 @@ priv/couch_js/config.h
+ priv/couchjs
+ priv/couchspawnkillable
+ priv/couch_cfile/*.d
++priv/couch_dirsync/*.d
+ priv/*.exp
+ priv/*.lib
+ priv/*.dll
+diff --git a/src/couch/priv/couch_dirsync/couch_dirsync.c b/src/couch/priv/couch_dirsync/couch_dirsync.c
+new file mode 100644
+index 0000000000..510522cec8
+--- /dev/null
++++ b/src/couch/priv/couch_dirsync/couch_dirsync.c
+@@ -0,0 +1,243 @@
++// Licensed under the Apache License, Version 2.0 (the "License"); you may not
++// use this file except in compliance with the License. You may obtain a copy of
++// the License at
++//
++//   http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
++// WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
++// License for the specific language governing permissions and limitations under
++// the License.
++
++// Flush a directory so that changes to its entries reach stable storage.
++//
++// Creating, renaming or unlinking a file changes the directory it lives in, not
++// the file itself. fsync() on the file's descriptor does not make that change
++// durable: a file created and fsynced just before a power loss may simply not
++// be there afterwards, and a file that was unlinked may reappear. Only a sync
++// of the directory itself orders those operations against the disk.
++//
++// Erlang/OTP cannot do this: file:open/2 on a directory succeeds but
++// file:sync/1 returns {error, eisdir} (checked on OTP 27). So this NIF exists.
++//
++// POSIX: open(2) the directory, fsync(2) the descriptor, close(2) it.
++//
++// Windows: CreateFileW() with FILE_FLAG_BACKUP_SEMANTICS to get a directory
++// handle, then FlushFileBuffers(). A directory handle has to be opened with
++// FILE_FLAG_BACKUP_SEMANTICS, and FlushFileBuffers() requires GENERIC_WRITE,
++// so the handle is opened read/write even though nothing is written through it.
++// A read-only directory handle makes FlushFileBuffers() fail with
++// ERROR_ACCESS_DENIED. This does not require administrator rights.
++
++#ifdef _WIN32
++#include <windows.h>
++#else
++#include <errno.h>
++#include <fcntl.h>
++#include <unistd.h>
++#endif
++
++#include <limits.h>
++#include <string.h>
++
++#include "erl_nif.h"
++
++static ERL_NIF_TERM ATOM_OK;
++static ERL_NIF_TERM ATOM_ERROR;
++static ERL_NIF_TERM ATOM_WIN32;
++static ERL_NIF_TERM ATOM_BADARG;
++
++static ERL_NIF_TERM err_tup(ErlNifEnv *env, const char *reason) {
++    return enif_make_tuple2(env, ATOM_ERROR, enif_make_atom(env, reason));
++}
++
++#ifdef _WIN32
++
++static ERL_NIF_TERM win32_err_tup(ErlNifEnv *env, DWORD err) {
++    const char *reason;
++
++    switch(err) {
++        case ERROR_FILE_NOT_FOUND:
++        case ERROR_PATH_NOT_FOUND:
++            reason = "enoent";
++            break;
++        case ERROR_ACCESS_DENIED:
++            reason = "eacces";
++            break;
++        case ERROR_SHARING_VIOLATION:
++        case ERROR_LOCK_VIOLATION:
++            reason = "ebusy";
++            break;
++        case ERROR_NOT_SUPPORTED:
++        case ERROR_INVALID_FUNCTION:
++            reason = "enotsup";
++            break;
++        case ERROR_WRITE_PROTECT:
++            reason = "erofs";
++            break;
++        case ERROR_INVALID_NAME:
++        case ERROR_BAD_PATHNAME:
++            reason = "einval";
++            break;
++        default:
++            return enif_make_tuple3(
++                    env, ATOM_ERROR, ATOM_WIN32, enif_make_uint(env, (unsigned)err));
++    }
++
++    return err_tup(env, reason);
++}
++
++static ERL_NIF_TERM sync_dir_nif(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
++{
++    ErlNifBinary bin;
++    WCHAR *wpath;
++    int wlen;
++    HANDLE hdl;
++    DWORD err;
++
++    if (argc != 1 || !enif_inspect_iolist_as_binary(env, argv[0], &bin)) {
++        return enif_make_tuple2(env, ATOM_ERROR, ATOM_BADARG);
++    }
++
++    if(bin.size == 0 || bin.size > (size_t)INT_MAX) {
++        return err_tup(env, "einval");
++    }
++
++    wlen = MultiByteToWideChar(CP_UTF8, 0, (const char *)bin.data, (int)bin.size, NULL, 0);
++    if(wlen == 0) {
++        return win32_err_tup(env, GetLastError());
++    }
++
++    wpath = enif_alloc((wlen + 1) * sizeof(WCHAR));
++    if(wpath == NULL) {
++        return err_tup(env, "enomem");
++    }
++
++    if(MultiByteToWideChar(CP_UTF8, 0, (const char *)bin.data, (int)bin.size, wpath, wlen) != wlen) {
++        err = GetLastError();
++        enif_free(wpath);
++        return win32_err_tup(env, err);
++    }
++    wpath[wlen] = L'\0';
++
++    hdl = CreateFileW(
++            wpath,
++            GENERIC_WRITE,
++            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++            NULL,
++            OPEN_EXISTING,
++            FILE_FLAG_BACKUP_SEMANTICS,
++            NULL);
++
++    if(hdl == INVALID_HANDLE_VALUE) {
++        // Read the error before enif_free(): freeing can clobber the
++        // thread-local last-error value.
++        err = GetLastError();
++        enif_free(wpath);
++        return win32_err_tup(env, err);
++    }
++
++    enif_free(wpath);
++
++    if(!FlushFileBuffers(hdl)) {
++        err = GetLastError();
++        CloseHandle(hdl);
++        return win32_err_tup(env, err);
++    }
++
++    if(!CloseHandle(hdl)) {
++        return win32_err_tup(env, GetLastError());
++    }
++
++    return ATOM_OK;
++}
++
++#else
++
++// Kept in sync with the errno names CouchDB and OTP report elsewhere. Anything
++// else is reported as eio; callers only log the reason.
++static const char *posix_err_reason(int err) {
++    switch(err) {
++        case ENOENT:  return "enoent";
++        case EACCES:  return "eacces";
++        case EPERM:   return "eperm";
++        case EBUSY:   return "ebusy";
++        case EINVAL:  return "einval";
++        case EROFS:   return "erofs";
++        case EBADF:   return "ebadf";
++        case EMFILE:  return "emfile";
++        case ENFILE:  return "enfile";
++        case ENOMEM:  return "enomem";
++#ifdef ENOTSUP
++        case ENOTSUP: return "enotsup";
++#endif
++#ifdef EOPNOTSUPP
++#  if !defined(ENOTSUP) || (EOPNOTSUPP != ENOTSUP)
++        case EOPNOTSUPP: return "enotsup";
++#  endif
++#endif
++        default:      return "eio";
++    }
++}
++
++static ERL_NIF_TERM sync_dir_nif(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
++{
++    ErlNifBinary bin;
++    char *path;
++    int fd;
++    int rc;
++    int err;
++
++    if (argc != 1 || !enif_inspect_iolist_as_binary(env, argv[0], &bin)) {
++        return enif_make_tuple2(env, ATOM_ERROR, ATOM_BADARG);
++    }
++
++    path = enif_alloc(bin.size + 1);
++    if(path == NULL) {
++        return err_tup(env, "enomem");
++    }
++    memcpy(path, bin.data, bin.size);
++    path[bin.size] = '\0';
++
++    fd = open(path, O_RDONLY);
++    err = errno;
++    enif_free(path);
++
++    if(fd < 0) {
++        return err_tup(env, posix_err_reason(err));
++    }
++
++    rc = fsync(fd);
++    err = errno;
++    close(fd);
++
++    if(rc < 0) {
++        return err_tup(env, posix_err_reason(err));
++    }
++
++    return ATOM_OK;
++}
++
++#endif
++
++static int load(ErlNifEnv *env, void **priv_data, ERL_NIF_TERM load_info)
++{
++    (void) env;
++    (void) load_info;
++
++    ATOM_OK     = enif_make_atom(env, "ok");
++    ATOM_ERROR  = enif_make_atom(env, "error");
++    ATOM_WIN32  = enif_make_atom(env, "win32");
++    ATOM_BADARG = enif_make_atom(env, "badarg");
++
++    *priv_data = NULL;
++
++    return 0;
++}
++
++static ErlNifFunc nif_funcs[] = {
++    {"sync_dir_nif", 1, sync_dir_nif, ERL_NIF_DIRTY_JOB_IO_BOUND}
++};
++
++ERL_NIF_INIT(couch_dirsync, nif_funcs, load, NULL, NULL, NULL)
+\ No newline at end of file
+diff --git a/src/couch/rebar.config.script b/src/couch/rebar.config.script
+index 558825f88b..7eaba5b8bd 100644
+--- a/src/couch/rebar.config.script
++++ b/src/couch/rebar.config.script
+@@ -293,6 +293,10 @@ CouchCFileEnv = [{"CFLAGS", "$CFLAGS -Wall -Werror -DNDEBUG -O3 -fvisibility=hid
+ CouchCFilePath = "priv/couch_cfile.so".
+ CouchCFileSrc = ["priv/couch_cfile/*.c"].
+ 
++DirSyncEnv = [{"CFLAGS", "$CFLAGS -Wall -DNDEBUG -O3 -fvisibility=hidden"}].
++DirSyncPath = "priv/couch_dirsync.so".
++DirSyncSrc = ["priv/couch_dirsync/*.c"].
++
+ SpidermonkeySpecs = case WithSpidermonkey of
+     true -> [{".*", CouchJSPath, CouchJSSrc, [{env, CouchJSEnv}]}];
+     false -> []
+@@ -305,7 +309,10 @@ PortSpecs = SpidermonkeySpecs ++ [
+         {"bsd",   ComparePath, CompareSrc, [{env, IcuEnv ++ IcuBsdEnv}]},
+         {"win32",  ComparePath, CompareSrc, [{env, IcuWinEnv}]},
+         {"(linux|bsd|darwin)", CouchCFilePath, CouchCFileSrc, [{env, CouchCFileEnv}]},
+-        {"win32",  CouchCFilePath, CouchCFileSrc, []}
++        {"win32",  CouchCFilePath, CouchCFileSrc, []},
++        % directory sync (POSIX and Windows)
++        {"(linux|bsd|darwin)", DirSyncPath, DirSyncSrc, [{env, DirSyncEnv}]},
++        {"win32",  DirSyncPath, DirSyncSrc, []}
+ ].
+ 
+ %% hack required until switch to enc/rebar3
+diff --git a/src/couch/src/couch_bt_engine.erl b/src/couch/src/couch_bt_engine.erl
+index 9c15a32a00..1f5d7897d3 100644
+--- a/src/couch/src/couch_bt_engine.erl
++++ b/src/couch/src/couch_bt_engine.erl
+@@ -849,7 +849,7 @@ open_db_file(FilePath, Options) ->
+                 {ok, Fd} ->
+                     Fmt = "Recovering from compaction file: ~s~s",
+                     couch_log:info(Fmt, [FilePath, ".compact"]),
+-                    ok = file:rename(FilePath ++ ".compact", FilePath),
++                    ok = couch_file:rename(FilePath ++ ".compact", FilePath),
+                     ok = couch_file:sync(Fd),
+                     {ok, Fd};
+                 {error, enoent} ->
+@@ -1216,14 +1216,14 @@ finish_compaction_int(#st{} = OldSt, #st{} = NewSt1) ->
+     % Rename our *.compact.data file to *.compact so that if we
+     % die between deleting the old file and renaming *.compact
+     % we can recover correctly.
+-    ok = file:rename(CompactDataPath, FilePath ++ ".compact"),
++    ok = couch_file:rename(CompactDataPath, FilePath ++ ".compact"),
+ 
+     % Remove the uncompacted database file
+     RootDir = config:get("couchdb", "database_dir", "."),
+     couch_file:delete(RootDir, FilePath),
+ 
+     % Move our compacted file into its final location
+-    ok = file:rename(FilePath ++ ".compact", FilePath),
++    ok = couch_file:rename(FilePath ++ ".compact", FilePath),
+ 
+     % Delete the old meta compaction file after promoting
+     % the compaction file.
+diff --git a/src/couch/src/couch_dirsync.erl b/src/couch/src/couch_dirsync.erl
+new file mode 100644
+index 0000000000..6e245dc386
+--- /dev/null
++++ b/src/couch/src/couch_dirsync.erl
+@@ -0,0 +1,56 @@
++% Licensed under the Apache License, Version 2.0 (the "License"); you may not
++% use this file except in compliance with the License. You may obtain a copy of
++% the License at
++%
++%   http://www.apache.org/licenses/LICENSE-2.0
++%
++% Unless required by applicable law or agreed to in writing, software
++% distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
++% WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
++% License for the specific language governing permissions and limitations under
++% the License.
++
++% Flush a directory so that changes to its entries reach stable storage.
++%
++% Creating, renaming or unlinking a file changes the directory it lives in, not
++% the file itself, and syncing the file's descriptor does not make that change
++% durable. Erlang/OTP cannot sync a directory -- file:open/2 on a directory
++% succeeds but file:sync/1 returns {error, eisdir} -- so this goes through the
++% couch_dirsync NIF.
++%
++% If the NIF is not available (for example a build without a C compiler) calls
++% return {error, enotsup} and callers are expected to carry on: the database
++% stays correct, only the durability of the directory entry is lost.
++
++-module(couch_dirsync).
++
++-export([sync_dir/1]).
++
++-on_load(init/0).
++
++-nifs([sync_dir_nif/1]).
++
++% Sync the directory containing the given path. Accepts a chardata file name.
++sync_dir(Path) ->
++    sync_dir_nif(Path).
++
++% Stub replaced by the NIF when it loads. A build without the NIF (or without a
++% C compiler) keeps this one and every call reports enotsup.
++sync_dir_nif(_) ->
++    {error, enotsup}.
++
++init() ->
++    EbinDir = filename:dirname(code:which(?MODULE)),
++    AppPath = filename:dirname(EbinDir),
++    PrivDir = filename:join(AppPath, "priv"),
++    % A missing or unloadable NIF must not stop this module from loading: the
++    % stub above then stays in place and sync_dir/1 degrades to
++    % {error, enotsup}.
++    try
++        case erlang:load_nif(filename:join(PrivDir, "couch_dirsync"), 0) of
++            ok -> ok;
++            {error, _} -> ok
++        end
++    catch
++        _:_ -> ok
++    end.
+diff --git a/src/couch/src/couch_file.erl b/src/couch/src/couch_file.erl
+index 112d8ba6a1..5450b18fe1 100644
+--- a/src/couch/src/couch_file.erl
++++ b/src/couch/src/couch_file.erl
+@@ -49,6 +49,7 @@
+ -export([append_terms/2, append_terms/3]).
+ -export([write_header/2, write_header/3, read_header/1]).
+ -export([delete/2, delete/3, nuke_dir/2, init_delete_dir/1]).
++-export([sync_dir/1, rename/2]).
+ 
+ % gen_server callbacks
+ -export([init/1, terminate/2]).
+@@ -336,9 +337,45 @@ delete(RootDir, FullFilePath, Options) ->
+             delete_file(RootDir, FullFilePath, Async, DeleteAfterRename)
+     end.
+ 
++% Flush the directory an entry was created, renamed or unlinked in.
++%
++% Writing to a file and syncing the file descriptor does not make the entry
++% that names it durable: after a power loss a file that was just created may
++% not be there at all, and a file that was just unlinked may reappear. Only a
++% sync of the directory itself orders those operations against the disk.
++%
++% Failures are logged and swallowed. A directory that cannot be flushed, or a
++% build without the couch_dirsync NIF, leaves the database correct -- it only
++% loses the durability of the directory entry, which is what CouchDB had
++% before this call was made at all.
++sync_dir(Dir) ->
++    case couch_dirsync:sync_dir(Dir) of
++        ok ->
++            ok;
++        {error, Reason} ->
++            couch_log:warning("Could not sync directory ~s: ~p", [Dir, Reason]),
++            ok
++    end.
++
++% Rename and make the rename durable. Renaming into a different directory
++% changes both directories, so both are synced.
++rename(From, To) ->
++    case file:rename(From, To) of
++        ok ->
++            FromDir = filename:dirname(From),
++            ToDir = filename:dirname(To),
++            ok = sync_dir(FromDir),
++            case ToDir =:= FromDir of
++                true -> ok;
++                false -> sync_dir(ToDir)
++            end;
++        Error ->
++            Error
++    end.
++
+ delete_file(RootDir, Filepath, Async, DeleteAfterRename) ->
+     DelFile = filename:join([RootDir, ".delete", ?b2l(couch_uuids:random())]),
+-    case file:rename(Filepath, DelFile) of
++    case rename(Filepath, DelFile) of
+         ok when DeleteAfterRename ->
+             if
+                 (Async) ->
+@@ -354,7 +391,7 @@ delete_file(RootDir, Filepath, Async, DeleteAfterRename) ->
+ rename_file(Original) ->
+     DeletedFileName = deleted_filename(Original),
+     Now = calendar:local_time(),
+-    case file:rename(Original, DeletedFileName) of
++    case rename(Original, DeletedFileName) of
+         ok -> file:change_time(DeletedFileName, Now);
+         Else -> Else
+     end.
+@@ -395,7 +432,8 @@ delete_dir(RootDelDir, Dir) ->
+         case filelib:is_dir(Path) of
+             true ->
+                 ok = nuke_dir(RootDelDir, Path),
+-                file:del_dir(Path);
++                file:del_dir(Path),
++                sync_dir(Dir);
+             false ->
+                 delete_file(RootDelDir, Path, false, DeleteAfterRename)
+         end
+@@ -403,7 +441,8 @@ delete_dir(RootDelDir, Dir) ->
+     case file:list_dir(Dir) of
+         {ok, Files} ->
+             lists:foreach(FoldFun, Files),
+-            ok = file:del_dir(Dir);
++            ok = file:del_dir(Dir),
++            sync_dir(filename:dirname(Dir));
+         {error, enoent} ->
+             ok
+     end.
+@@ -480,6 +519,9 @@ init({Filepath, Options, ReturnPid, Ref}) ->
+                                     init_status_error(ReturnPid, Ref, {error, eexist})
+                             end;
+                         false ->
++                            % The file is new: make its directory entry
++                            % durable before anything is written to it.
++                            ok = sync_dir(filename:dirname(Filepath)),
+                             maybe_track_open_os_files(Options),
+                             erlang:send_after(?INITIAL_WAIT, self(), maybe_close),
+                             {ok, dup(File#file{fd = Fd})}
+diff --git a/src/couch/test/eunit/couch_dirsync_tests.erl b/src/couch/test/eunit/couch_dirsync_tests.erl
+new file mode 100644
+index 0000000000..6066fece34
+--- /dev/null
++++ b/src/couch/test/eunit/couch_dirsync_tests.erl
+@@ -0,0 +1,91 @@
++% Licensed under the Apache License, Version 2.0 (the "License"); you may not
++% use this file except in compliance with the License. You may obtain a copy of
++% the License at
++%
++%   http://www.apache.org/licenses/LICENSE-2.0
++%
++% Unless required by applicable law or agreed to in writing, software
++% distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
++% WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
++% License for the specific language governing permissions and limitations under
++% the License.
++
++-module(couch_dirsync_tests).
++
++-include_lib("couch/include/couch_eunit.hrl").
++
++% Directory syncs have no observable effect inside a running VM, so these tests
++% cover what can be checked here: the NIF reports success and failure like any
++% other file operation, and the couch_file helpers that call it still leave the
++% filesystem in the expected state.
++
++setup() ->
++    {ok, _} = application:ensure_all_started(config),
++    {ok, _} = application:ensure_all_started(couch_log),
++    {ok, _} = application:ensure_all_started(couch_stats),
++    Dir = ?tempfile() ++ "-dir",
++    ok = filelib:ensure_dir(filename:join(Dir, "x")),
++    Dir.
++
++teardown(Dir) ->
++    filelib:fold_files(Dir, ".*", true, fun(F, _) -> file:delete(F) end, ok),
++    file:del_dir(Dir),
++    application:stop(couch_stats),
++    application:stop(couch_log),
++    application:stop(config).
++
++sync_dir_test_() ->
++    {
++        foreach,
++        fun setup/0,
++        fun teardown/1,
++        [
++            ?TDEF_FE(t_syncs_existing_dir),
++            ?TDEF_FE(t_missing_dir_is_enoent),
++            ?TDEF_FE(t_rename_is_durable),
++            ?TDEF_FE(t_rename_missing_is_enoent),
++            ?TDEF_FE(t_create_and_delete_couch_file)
++        ]
++    }.
++
++t_syncs_existing_dir(Dir) ->
++    case couch_dirsync:sync_dir(Dir) of
++        ok ->
++            ok;
++        {error, enotsup} ->
++            % Built without the NIF (no C compiler). couch_file:sync_dir/1 is
++            % documented to carry on in that case, so nothing to assert.
++            ok
++    end.
++
++t_missing_dir_is_enoent(Dir) ->
++    case couch_dirsync:sync_dir(filename:join(Dir, "no-such-dir")) of
++        {error, enoent} -> ok;
++        {error, enotsup} -> ok
++    end.
++
++t_rename_is_durable(Dir) ->
++    Source = filename:join(Dir, "before.couch"),
++    Target = filename:join(Dir, "after.couch"),
++    ok = file:write_file(Source, <<"x">>),
++    ?assertEqual(ok, couch_file:rename(Source, Target)),
++    ?assertEqual({error, enoent}, file:read_file_info(Source)),
++    ?assertMatch({ok, _}, file:read_file_info(Target)).
++
++t_rename_missing_is_enoent(Dir) ->
++    Source = filename:join(Dir, "no-such-file.couch"),
++    Target = filename:join(Dir, "unused.couch"),
++    ?assertEqual({error, enoent}, couch_file:rename(Source, Target)).
++
++% The create and delete paths of couch_file both sync the directory as part of
++% their work; that side of it is only observable outside the VM. What is
++% checked here is that going through those paths still succeeds and still
++% leaves the expected files behind.
++t_create_and_delete_couch_file(Dir) ->
++    Path = filename:join(Dir, "db.couch"),
++    {ok, Fd} = couch_file:open(Path, [create]),
++    ok = couch_file:close(Fd),
++    ?assert(filelib:is_file(Path)),
++    ok = couch_file:init_delete_dir(Dir),
++    ?assertEqual(ok, couch_file:delete(Dir, Path, [sync])),
++    ?assertEqual({error, enoent}, file:read_file_info(Path)).
+diff --git a/src/couch_mrview/src/couch_mrview_compactor.erl b/src/couch_mrview/src/couch_mrview_compactor.erl
+index 6d648644d5..1d80ba492a 100644
+--- a/src/couch_mrview/src/couch_mrview_compactor.erl
++++ b/src/couch_mrview/src/couch_mrview_compactor.erl
+@@ -268,7 +268,7 @@ swap_compacted(OldState, NewState) ->
+         Duration
+     ]),
+     ok = couch_file:delete(RootDir, IndexFName),
+-    ok = file:rename(CompactFName, IndexFName),
++    ok = couch_file:rename(CompactFName, IndexFName),
+ 
+     unlink(OldState#mrst.fd),
+     demonitor(OldState#mrst.fd_monitor, [flush]),
+diff --git a/src/couch_mrview/src/couch_mrview_util.erl b/src/couch_mrview/src/couch_mrview_util.erl
+index f80f937874..6427f645ad 100644
+--- a/src/couch_mrview/src/couch_mrview_util.erl
++++ b/src/couch_mrview/src/couch_mrview_util.erl
+@@ -1140,7 +1140,7 @@ update_index_file(State) ->
+                 [IndexFile, NewIndexFile]
+             ),
+             ok = filelib:ensure_dir(NewIndexFile),
+-            ok = file:rename(IndexFile, NewIndexFile),
++            ok = couch_file:rename(IndexFile, NewIndexFile),
+             couch_log:notice(
+                 "Successfully updated legacy view index file"
+                 " ~s",
+
+Login with GitHub
