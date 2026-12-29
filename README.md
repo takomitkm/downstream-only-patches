@@ -30,3 +30,4 @@ owner|repo/
 | --- | --- | --- |
 | [`clash-verge-rev\|clash-verge-rev/main.diff`](https://github.com/takomitkm/downstream-only-patches/blob/main/clash-verge-rev%7Cclash-verge-rev/main.diff) | [#8827](https://github.com/clash-verge-rev/clash-verge-rev/pull/8827) | 我怕喝茶，不想留名 |
 | [`apache\|couchdb/dirsync-proposal.diff`](https://github.com/takomitkm/downstream-only-patches/blob/main/apache%7Ccouchdb/dirsync-proposal.diff) | — | CouchDB 目录同步（dirsync）提案，尚未合入上游 |
+| [`telegramdesktop\|tdesktop/tool-hide-orphan-system-tooltips.py`](https://github.com/takomitkm/downstream-only-patches/blob/main/telegramdesktop%7Ctdesktop/tool-hide-orphan-system-tooltips.py) | — | Win11 系统 caption 按钮 tooltip 残留的免编译清理脚本（配套工具，非 .diff）；telegramdesktop/tdesktop#30465 被维护者关闭为 system bug，无源码修复 |
