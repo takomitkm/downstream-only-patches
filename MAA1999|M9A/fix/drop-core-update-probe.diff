@@ -1,0 +1,1582 @@
+diff --git a/agent/agent_runtime.py b/agent/agent_runtime.py
+index c38aa8af553ab742b1f1791b892ce8237186905f..c28dcc0af36f724cbcc342fa4411b2f1c8774d77 100644
+--- a/agent/agent_runtime.py
++++ b/agent/agent_runtime.py
+@@ -94,6 +94,18 @@ def run_agent(project_root_dir: str) -> int:
+     # 必须在导入 maa.agent 之后调用，原因见 _log_maafw_version
+     _log_maafw_version()
+ 
++    # 必须早于 import custom：custom 会连带执行 combat/depot_maintain 顶层的
++    # `from libs.drop_core import ...`，坏二进制在进程内 import 是接不住的 SIGILL。
++    # 预检顺序：M9A 版本 → 查组件兼容性记录（有记录零探测、就地执行结论）→ 无记录才
++    # 对 agent/libs 下全部原生扩展逐个起子进程探针；致命判定的组件隔离改名 + 阻断
++    # sys.modules，让对应 try/except 以可捕获的 ModuleNotFoundError 走既有 fallback。
++    try:
++        from utils.component_probe import ensure_components_compatible
++
++        ensure_components_compatible()
++    except Exception as error:  # 预检自身故障不得阻断 Agent 启动
++        logger.warning(f"组件兼容性预检异常（{error}），跳过预检按原流程启动")
++
+     import custom
+ 
+     custom.register_all()
+diff --git a/agent/custom/action/combat.py b/agent/custom/action/combat.py
+index cef669d322c4413c08ea7ec435359fc892543fdc..e5a8f73fddac1df19a8529d69af43c90f5858981 100644
+--- a/agent/custom/action/combat.py
++++ b/agent/custom/action/combat.py
+@@ -8,6 +8,7 @@ from maa.agent.agent_server import AgentServer
+ from maa.context import Context
+ from maa.custom_action import CustomAction
+ from maa.define import OCRResult, RecognitionDetail
++from utils.drop_core_diag import describe_drop_core_import_error
+ from utils.logger import logger
+ from utils.maa_types import boxed_results, is_hit, ocr_result, ocr_text
+ from utils.maafocus import focus
+@@ -24,8 +25,10 @@ try:
+     )  # pyright: ignore[reportMissingImports]
+ 
+     _drop_recognition_available = True
+-except ImportError:
+-    logger.warning("掉落识别模块不可用，掉落上报功能已禁用")
++except ImportError as exc:
++    # 级别维持原状（warning，用户需要知道掉落上报被禁用），消息按异常类型给出具体成因；
++    # 单行诊断，不带 traceback —— 导入发生在模块加载期，堆栈固定且无信息量
++    logger.warning(f"掉落识别模块不可用，掉落上报功能已禁用：{describe_drop_core_import_error(exc)}")
+ 
+ 
+ @AgentServer.custom_action("SwitchCombatTimes")
+diff --git a/agent/custom/action/depot_maintain.py b/agent/custom/action/depot_maintain.py
+index b55b64c034b89173044f64fe71da35ced4479087..c269868b780df7a51421feeea2073e152ce9048b 100644
+--- a/agent/custom/action/depot_maintain.py
++++ b/agent/custom/action/depot_maintain.py
+@@ -31,6 +31,7 @@ from typing import Any
+ from maa.agent.agent_server import AgentServer
+ from maa.context import Context
+ from maa.custom_action import CustomAction
++from utils.drop_core_diag import describe_drop_core_import_error
+ from utils.i18n import t
+ from utils.logger import logger
+ from utils.maa_types import is_hit, ocr_text
+@@ -71,8 +72,10 @@ try:
+     from libs.drop_core import DropRecognitionState  # pyright: ignore[reportMissingImports]
+ 
+     _drop_core_available = True
+-except ImportError:
+-    logger.debug("掉落识别模块不可用，库存保持将自读结算页掉落行")
++except ImportError as exc:
++    # 与 combat.py 同一判定：dev 版缺 drop_core 属常态、走 debug，但诊断里带上具体成因
++    # （本体缺失 / 内部依赖缺失 / 二进制加载失败），单行、不带 traceback
++    logger.debug(f"掉落识别模块不可用，库存保持将自读结算页掉落行：{describe_drop_core_import_error(exc)}")
+ 
+ SNAPSHOT_TS_FORMAT = "%Y-%m-%d %H:%M:%S"
+ SNAPSHOT_TTL_HOURS = 24
+diff --git a/agent/utils/component_probe.py b/agent/utils/component_probe.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..91fbbd55d3e9449cb3f21e999742a91519c67be9
+--- /dev/null
++++ b/agent/utils/component_probe.py
+@@ -0,0 +1,387 @@
++"""可替换原生组件的子进程兼容性探测（版本记录优先 + 致命崩溃改名隔离）。
++
++背景（MAA1999/M9A#1091）：发布版随包的 `agent/libs/*.so|*.pyd` 是预编译原生扩展。若产物
++用了目标 CPU 不支持的指令（如 AVX2），**进程内** import 触发 SIGILL——进程级信号，
++任何 `except ImportError` 都接不住，整个 Agent 无回溯地被杀掉（POSIX 退出码 132）。
++唯一能把「不可捕获的信号」转译成「可判定结果」的办法，是在隔离子进程里 import。
++
++启动预检的顺序（用户 2026-12-26 定）：
++
++1. **取当前 M9A 版本号**——PI 真通道 `pienv.project_version()`（PI_VERSION，发布时
++   build-release.mjs 把 release tag 盖进 interface.json 传给 agent），取不到回退包内
++   interface.json；两条都空 → 空版本：探测但不写记录（避免无键结论）。
++2. **查专用记录文件** `config/component_compat.json`：该版本号有没有检测记录？
++   有 ⇒ 本次启动**零子进程探测**（满足 #1091「后续启动直接使用缓存」）。记录按
++   「版本 → 组件 → 结论」两层存。命中 deadly 记录时的就地再隔离/阻断是**执行已存
++   结论**（一次改名 + sys.modules 置位），不是重新检测，不违背"记录命中不检测"。
++3. **无记录才检测**：发现 `agent/libs/` 下**全部**可被本解释器导入的原生扩展
++   （glob + find_spec，只定位、不执行），每个一个子进程探针。同版本下新增组件只补探
++   新增的那一个，已有结论的组件不复探。
++
++判定与处置（改名隔离，不删除——坏二进制是指令集取证的本体）：
++
++- 致命崩溃 → 该文件原子改名为 `<原名>.unusable` + 本进程 `sys.modules["libs.<名>"]`
++  置 None。阻断利用 CPython 规则：sys.modules 中的 None 条目使后续 `from libs.x import
++  ...` 抛**可捕获的** ModuleNotFoundError（"import of libs.x halted"），落进各组件自己的
++  try/except fallback（drop_core → combat/depot_maintain 的 READ_SETTLEMENT /
++  READ_ESTIMATE）与分型诊断。改名失败（只读包，如 macOS .app）时阻断独立生效。
++- 探针报普通 Python 导入错误（可捕获类）→ 不动文件、不阻断、不记录：进程内本来接得住，
++  分型诊断会说明成因；同版本下次启动会再探（无记录）。
++- 探针起不来 / 超时 / 退出码无法解释 → 零处置、不记录，下次启动重试。
++  宁可漏隔离，不可误删可用二进制。
++
++范围边界（诚实声明）：本框架覆盖的是**进程内 import 即崩**这类可替换原生组件
++（agent/libs 扩展，框架按目录发现、不点名组件——drop_core 只是当前唯一在册项）。
++截图方式/点击方式属于 MaaFW controller 能力：方法在连接时定型、验证需要真实游戏窗口、
++点击探测本身有副作用，启动期探测不了——不在本框架硬编一个假探测。
++
++依赖方向：本模块只依赖 stdlib 与 utils 纯工具（logger / runtime_paths / pienv /
++account_store），必须保持可在无 maa 环境下导入（agent_runtime 在 import maa 前后均可调用）。
++"""
++
++from __future__ import annotations
++
++import contextlib
++import importlib.util
++import json
++import os
++import re
++import subprocess
++import sys
++from collections.abc import Callable
++from datetime import datetime
++from pathlib import Path
++from typing import Any, NamedTuple
++
++from utils.account_store import load_json_object
++from utils.logger import logger
++from utils.runtime_paths import get_runtime_paths
++
++RECORDS_VERSION = 1
++RECORDS_NAME = "component_compat.json"
++UNUSABLE_SUFFIX = ".unusable"
++PROBE_TIMEOUT_SECONDS = 30
++STDERR_TAIL_CHARS = 300
++
++# 原生扩展的文件形态（Python 能 import 的 only；.dll/.dylib 不是扩展模块）
++_EXTENSION_GLOBS = ("*.so", "*.pyd")
++
++# 组件结局标签（记录值与返回值共用）
++OUTCOME_OK = "ok"  # 实测通过（或记录命中 ok：零探测放行）
++OUTCOME_DEADLY = "deadly"  # 实测致命：隔离 + 阻断
++OUTCOME_DEADLY_APPLIED = "deadly-applied"  # 记录命中 deadly：就地再隔离/阻断，未起探针
++OUTCOME_CATCHABLE = "catchable"  # 可捕获的导入错误：零处置，进程内 fallback 接管
++OUTCOME_UNKNOWN = "unknown"  # 探针不可用/结果无法解释：零处置，下次重探
++
++# 进程级致命的 POSIX 信号：SIGILL / SIGABRT / SIGSEGV。
++# 不含 SIGKILL(9) 等——那通常是环境性击杀（OOM、超时），不该归因给组件二进制。
++_FATAL_POSIX_SIGNALS = {4, 6, 11}
++# Windows 原生崩溃会以 NTSTATUS 作退出码（subprocess 里可能以 DWORD 原值或有符号形态出现）：
++# STATUS_ILLEGAL_INSTRUCTION / STATUS_ACCESS_VIOLATION / STATUS_PRIVILEGED_INSTRUCTION
++_FATAL_WINDOWS_CODES = {0xC000001D, 0xC0000005, 0xC0000096}
++
++_TRACEBACK_RE = re.compile(r"Traceback \(most recent call last\)|ModuleNotFoundError|ImportError")
++
++
++class ComponentTarget(NamedTuple):
++    """一个待检测组件：模块名（libs.<module>）与本解释器实际会导入的文件。"""
++
++    module: str
++    path: Path
++
++
++def classify_probe_result(returncode: int, stderr_text: str) -> str:
++    """把探针子进程结局分类为 ok / deadly / catchable / unknown（纯函数，可表单测试）。
++
++    returncode 取 subprocess.run（无 shell）语义。三种崩溃形状都要认（分支顺序即判据顺序）：
++
++    - Windows 原生崩溃以 NTSTATUS 作退出码，DWORD 原值（3221225501）或其有符号形态
++      （-1073741795）都可能出现，按低 32 位匹配，放在信号判断之前——否则会被误当普通信号；
++    - POSIX 致命信号：subprocess 原生形状为负信号号（-4 = SIGILL）；
++    - 经 shell 包装的 POSIX 崩溃为 128+信号（132），兜底识别。
++
++    SIGKILL(9)/137 等环境性击杀**不**归因组件二进制；>128 的普通脚本退出码也不。
++    """
++    if returncode == 0:
++        return OUTCOME_OK
++    if (returncode & 0xFFFFFFFF) in _FATAL_WINDOWS_CODES:
++        return OUTCOME_DEADLY
++    if returncode < 0:
++        return OUTCOME_DEADLY if -returncode in _FATAL_POSIX_SIGNALS else OUTCOME_UNKNOWN
++    if returncode > 128 and returncode - 128 in _FATAL_POSIX_SIGNALS:
++        return OUTCOME_DEADLY
++    if _TRACEBACK_RE.search(stderr_text):
++        # 探针跑到 Python 层抛错（缺依赖/缺符号等）：进程内同样接得住，不算致命
++        return OUTCOME_CATCHABLE
++    return OUTCOME_UNKNOWN
++
++
++def current_m9a_version() -> str:
++    """M9A 自身版本号（记录键）。PI_VERSION 是发布链路注入的真值；取不到时回退读包内
++    interface.json 的 version（dev 里是占位 v0.1.0——dev 没有 agent/libs，键不参与判定）。
++    两条都空返回空串：调用方按「无版本 ⇒ 探测但不写记录」处理。
++    """
++    from utils import pienv
++
++    try:
++        version = pienv.project_version().strip()
++    except Exception:  # pienv 初始化异常（畸形 PI env）不该拖垮启动预检
++        version = ""
++    if version:
++        return version
++    try:
++        with open(get_runtime_paths().interface_file, encoding="utf-8") as file:
++            return str(json.load(file).get("version", "")).strip()
++    except (OSError, ValueError):
++        return ""
++
++
++def discover_native_components(agent_dir: Path) -> list[ComponentTarget]:
++    """发现 agent/libs 下本解释器**会实际导入**的原生扩展（只定位、不执行）。
++
++    步骤：glob 扩展文件 → 取模块名（首个点前段，如 drop_core.cpython-313-...so → drop_core）
++    → find_spec 解析本解释器真正会命中的那份文件（Android 多 ABI 包里同目录并存的
++    他 ABI 文件不是本进程的失效源，find_spec 自动指对）。按模块名去重、排序，
++    保证探测顺序稳定。已隔离的 `*.unusable` 不匹配扩展 glob，天然出局。
++    """
++    libs_dir = agent_dir / "libs"
++    if not libs_dir.is_dir():
++        return []
++    names: set[str] = set()
++    for pattern in _EXTENSION_GLOBS:
++        for file in libs_dir.glob(pattern):
++            if file.is_file():
++                names.add(file.stem.split(".")[0])
++    targets: list[ComponentTarget] = []
++    for module in sorted(names):
++        origin = _locate_module_file(agent_dir, module)
++        if origin is not None:
++            targets.append(ComponentTarget(module, origin))
++    return targets
++
++
++def _locate_module_file(agent_dir: Path, module: str) -> Path | None:
++    """find_spec 定位 `libs.<module>` 的实际文件；临时插入 agent_dir 并还原 sys.modules。"""
++    full_name = f"libs.{module}"
++    inserted = str(agent_dir) not in sys.path
++    saved = {key: sys.modules.pop(key) for key in ("libs", full_name) if key in sys.modules}
++    try:
++        if inserted:
++            sys.path.insert(0, str(agent_dir))
++        try:
++            spec = importlib.util.find_spec(full_name)
++        except (ImportError, ValueError):
++            return None
++    finally:
++        if inserted:
++            with contextlib.suppress(ValueError):
++                sys.path.remove(str(agent_dir))
++        sys.modules.pop("libs", None)
++        sys.modules.update(saved)
++    if spec is None or not spec.origin or spec.origin in ("namespace", "builtins", "frozen"):
++        return None
++    origin = Path(spec.origin)
++    return origin if origin.is_file() else None
++
++
++def run_probe(module: str, agent_dir: Path) -> subprocess.CompletedProcess[str]:
++    """子进程 import 被测组件；崩的只是探针，一个组件崩不影响其他组件的探针。
++
++    命令形状与 CI 自检（tools/ci/download_drop_core.py）一致。stderr 里若带
++    faulthandler 回溯（宿主注入了 PYTHONFAULTHANDLER 时）就是隔离判据的直接证据。
++    """
++    statement = (
++        f"import sys, importlib; sys.path.insert(0, {str(agent_dir)!r}); importlib.import_module('libs.{module}')"
++    )
++    return subprocess.run(
++        [sys.executable, "-c", statement],
++        capture_output=True,
++        text=True,
++        encoding="utf-8",
++        errors="replace",
++        timeout=PROBE_TIMEOUT_SECONDS,
++    )
++
++
++def block_in_process_import(module: str, reason: str) -> None:
++    """把 sys.modules 条目置 None：后续进程内 import 转为可捕获的 ModuleNotFoundError。
++
++    None 条目是 CPython 公开的"halted import"机制，但 sys.modules 的标注类型是
++    dict[str, ModuleType]，strict 模式下要经 object 值类型的别名写入。
++    """
++    halted: dict[str, Any] = sys.modules
++    halted[f"libs.{module}"] = None
++    logger.debug(f"已阻断进程内导入 libs.{module}：{reason}")
++
++
++def quarantine_binary(module_path: Path) -> Path | None:
++    """同目录原子改名为 `<原名>.unusable`，返回新路径；失败（只读包等）返回 None。"""
++    target = module_path.with_name(module_path.name + UNUSABLE_SUFFIX)
++    try:
++        os.replace(module_path, target)
++    except OSError as exc:
++        logger.warning(f"{module_path.name} 隔离改名失败（{exc}），仅阻断本进程导入")
++        return None
++    return target
++
++
++def load_records(records_path: Path) -> dict[str, Any]:
++    """读「M9A 版本 → {组件 → 结论}」记录表；损坏/schema 不符/坏字段按无记录处理。"""
++    data = load_json_object(records_path, {})
++    if data.get("version") != RECORDS_VERSION or not isinstance(data.get("records"), dict):
++        return {}
++    records: dict[str, Any] = {}
++    for version, components in data["records"].items():
++        if not isinstance(version, str) or not isinstance(components, dict):
++            continue
++        kept = {
++            name: value
++            for name, value in components.items()
++            if isinstance(name, str) and isinstance(value, dict) and value.get("result") in (OUTCOME_OK, OUTCOME_DEADLY)
++        }
++        if kept:
++            records[version] = kept
++    return records
++
++
++def _save_records(records: dict[str, Any], records_path: Path) -> None:
++    """整表原子落盘；失败只记 debug——本次处置已生效，记不住只影响下次要不要重探。"""
++    payload = {"version": RECORDS_VERSION, "records": records}
++    try:
++        records_path.parent.mkdir(parents=True, exist_ok=True)
++        tmp = records_path.parent / f".{records_path.name}.tmp"
++        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=4), encoding="utf-8")
++        os.replace(tmp, records_path)
++    except OSError as exc:
++        logger.debug(f"组件兼容性记录写入失败（不影响本次处置）: {exc}")
++
++
++def _enforce_deadly(target: ComponentTarget, entry: dict[str, Any]) -> str:
++    """按已存的 deadly 结论就地处置：再隔离（重装放回的文件）+ 阻断本进程导入。
++
++    这是执行记录，不是探测——不起子进程（顺序要求：版本有记录就不再检测）。
++    """
++    quarantine_binary(target.path)
++    block_in_process_import(target.module, f"M9A 版本记录判定 {target.module} 致命（{entry.get('detail', '')}）")
++    logger.warning(f"按记录隔离组件 libs.{target.module}（该 M9A 版本此前已判致命）；相关功能走既有 fallback")
++    return OUTCOME_DEADLY_APPLIED
++
++
++def ensure_components_compatibility(
++    agent_dir: Path,
++    records_path: Path,
++    *,
++    version: str,
++    discover: Callable[[Path], list[ComponentTarget]] = discover_native_components,
++    runner: Callable[[str, Path], subprocess.CompletedProcess[str]] = run_probe,
++) -> dict[str, str]:
++    """启动早期调用一次：版本 → 查记录 → 命中就地执行结论；未记录才逐组件探测并补记。
++
++    返回 {组件模块名: OUTCOME_*}。除 deadly/deadly-applied 外不动文件、不阻断；
++    所有异常路径收敛到 unknown 零处置。空版本：探测照常，记录不写（无键结论无复用价值）。
++    """
++    targets = discover(agent_dir)
++    results: dict[str, str] = {}
++    if not targets:
++        return results
++
++    recorded: dict[str, Any] = dict(load_records(records_path).get(version, {})) if version else {}
++    pending: list[ComponentTarget] = []
++    dirty = False
++
++    for target in targets:
++        entry = recorded.get(target.module)
++        if entry is not None and entry["result"] == OUTCOME_DEADLY:
++            results[target.module] = _enforce_deadly(target, entry)
++        elif entry is not None and entry["result"] == OUTCOME_OK:
++            # 记录说该版本此组件可用：零探测放行（同版本热修换货不重检，见 docstring 边界）
++            logger.debug(f"组件 libs.{target.module} 命中可用记录，跳过探测")
++            results[target.module] = OUTCOME_OK
++        else:
++            pending.append(target)
++
++    if not pending:
++        return results
++
++    for target in pending:
++        try:
++            completed = runner(target.module, agent_dir)
++        except subprocess.TimeoutExpired:
++            logger.warning(f"组件 {target.module} 探针超时（{PROBE_TIMEOUT_SECONDS}s），不隔离，下次启动重探")
++            results[target.module] = OUTCOME_UNKNOWN
++            continue
++        except OSError as exc:
++            logger.warning(f"组件 {target.module} 探针无法启动（{exc}），不隔离，下次启动重探")
++            results[target.module] = OUTCOME_UNKNOWN
++            continue
++
++        stderr_tail = (completed.stderr or "")[-STDERR_TAIL_CHARS:].strip()
++        kind = classify_probe_result(completed.returncode, stderr_tail)
++        detail = f"returncode={completed.returncode}; stderr_tail={stderr_tail!r}"
++        checked_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
++
++        if kind == OUTCOME_DEADLY:
++            quarantine_binary(target.path)
++            block_in_process_import(target.module, "子进程探针中致命崩溃")
++            logger.warning(
++                f"组件 libs.{target.module} 在本机加载会崩掉进程（{detail.split(';')[0]}），"
++                f"已隔离并阻断；相关功能走既有 fallback"
++            )
++            results[target.module] = OUTCOME_DEADLY
++            if version:
++                recorded[target.module] = {
++                    "result": OUTCOME_DEADLY,
++                    "detail": detail,
++                    "file": target.path.name,
++                    "checked_at": checked_at,
++                }
++                dirty = True
++        elif kind == OUTCOME_OK:
++            logger.debug(f"组件 libs.{target.module} 探测通过")
++            results[target.module] = OUTCOME_OK
++            if version:
++                recorded[target.module] = {
++                    "result": OUTCOME_OK,
++                    "detail": detail,
++                    "file": target.path.name,
++                    "checked_at": checked_at,
++                }
++                dirty = True
++        elif kind == OUTCOME_CATCHABLE:
++            # 可捕获类失败：进程内 try/except 与分型诊断接管；不记录（环境修复后应重新判定）
++            logger.debug(f"组件 libs.{target.module} 探针报告可捕获的导入错误: {detail}")
++            results[target.module] = OUTCOME_CATCHABLE
++        else:
++            logger.warning(f"组件 libs.{target.module} 探针结果无法解释（{detail}），不隔离，下次启动重探")
++            results[target.module] = OUTCOME_UNKNOWN
++
++    if dirty:
++        records = load_records(records_path)
++        merged = dict(records.get(version, {}))
++        merged.update(recorded)  # 本次为权威结论，旧条目保留未被本次探测覆盖的部分
++        records[version] = merged
++        _save_records(records, records_path)
++    return results
++
++
++def ensure_components_compatible() -> dict[str, str]:
++    """agent_runtime 入口用的无参包装：路径与版本号全部取自运行时环境。"""
++    paths = get_runtime_paths()
++    return ensure_components_compatibility(
++        paths.agent_dir,
++        paths.config_dir / RECORDS_NAME,
++        version=current_m9a_version(),
++    )
++
++
++__all__ = [
++    "classify_probe_result",
++    "current_m9a_version",
++    "discover_native_components",
++    "run_probe",
++    "block_in_process_import",
++    "quarantine_binary",
++    "load_records",
++    "ensure_components_compatibility",
++    "ensure_components_compatible",
++]
+diff --git a/agent/utils/drop_core_diag.py b/agent/utils/drop_core_diag.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8560a70503b1f7cdc4b3a37b001f1f2a674c3128
+--- /dev/null
++++ b/agent/utils/drop_core_diag.py
+@@ -0,0 +1,55 @@
++"""drop_core 可选原生组件导入失败的诊断分类。
++
++`libs.drop_core` 是发布版随包分发的原生扩展（`.pyd` / `.so`，见 tools/ci/download_drop_core.py），
++开发版没有它。三种失败的排查方向完全不同，但 `except ImportError` 一把抓时只能打出同一句话：
++
++- 本体缺失：`ModuleNotFoundError`，`name` 指向 `libs` / `libs.drop_core` → 正常现象（dev 版），或发布包缺文件；
++- 内部依赖缺失：`ModuleNotFoundError`，`name` 是其他模块 → 原生扩展 import 的 Python 依赖没装好；
++- 二进制加载失败：非 `ModuleNotFoundError` 的 `ImportError`（Windows 的 "DLL load failed"、
++  Linux 的 "cannot open shared object file" 等）→ 解释器找到了扩展文件但动态加载失败
++  （依赖 DLL 缺失、架构不符、二进制损坏等；"cannot open shared object file" 指的是依赖项，
++  文件本身缺失会是 ModuleNotFoundError）；
++- 符号缺失：`ImportError` 且消息为 "cannot import name ..." → 模块加载成功但版本对不上。
++
++判定依据是 `ModuleNotFoundError` 类型与 `ImportError.name` 属性本身，不能只读消息文本猜
++（消息随解释器版本/平台措辞变化），也不能反过来仅凭 `ImportError` 就断言 `.so` 不存在。
++输出压成单行：调用点在模块导入期记一次日志，此处不需要、也不应该带 traceback
++（原始异常的类型与消息已足够定位，堆栈只会淹没同一行的其余日志）。
++"""
++
++from __future__ import annotations
++
++import re
++
++# `libs.drop_core` 及其宿主包 `libs` 本身缺失 → 原生模块本体不在
++_OWN_MODULE_ROOTS = ("libs",)
++
++# 已知消息形状按异常类型优先于文本判定；这里只用文本兜底区分符号缺失
++_CANNOT_IMPORT_NAME_RE = re.compile(r"cannot import name ['\"](?P<symbol>[\w.]+)['\"]")
++
++
++def describe_drop_core_import_error(exc: ImportError) -> str:
++    """把 drop_core 导入异常归一成一句单行诊断（类型 + 成因分类 + 原始消息）。
++
++    返回串始终不含换行，可直接插进 f-string 日志。
++    """
++    name = getattr(exc, "name", None) or ""
++    root = name.split(".", 1)[0]
++    text = " ".join(str(exc).split())
++
++    if isinstance(exc, ModuleNotFoundError) and root in _OWN_MODULE_ROOTS:
++        # name 为 libs.drop_core 时文件不在；name 为 libs 时连宿主目录都没有（cwd/sys.path 异常）
++        return f"原生模块本体缺失（ModuleNotFoundError: {text}）"
++    if isinstance(exc, ModuleNotFoundError):
++        return f"内部依赖缺失（缺少 {name!r}，ModuleNotFoundError: {text}）"
++
++    match = _CANNOT_IMPORT_NAME_RE.search(str(exc))
++    if match:
++        symbol = match.group("symbol")
++        return f"模块已加载但缺少符号 {symbol!r}（版本不匹配，ImportError: {text}）"
++
++    # DLL load failed / cannot open shared object file：文件存在但动态加载器拒绝了它
++    return f"原生二进制加载失败（{type(exc).__name__}: {text}）"
++
++
++__all__ = ["describe_drop_core_import_error"]
+diff --git a/agent/utils/logger.py b/agent/utils/logger.py
+index 5c6677a8ef0ed3ee932a11ab3f28ee5b98e25424..52716a5774765713fdc2df847d3557882c5bf1fe 100644
+--- a/agent/utils/logger.py
++++ b/agent/utils/logger.py
+@@ -124,9 +124,16 @@ except ImportError:
+ 
+ 
+ class _ConsoleFormatter(logging.Formatter):
+-    """无 loguru 时的标准 logging 回退路径。"""
++    """无 loguru 时的标准 logging 回退路径控制台 formatter。
+ 
+-    def format(self, record: Any):
++    只覆盖 formatMessage 把消息交给 loguru 共用的 _format_console_message 渲染；
++    traceback / stack_info 交给基类 format() 追加——基类会把 record.exc_info 经
++    formatException 结果缓存进 record.exc_text，重复调用同一 record 也只渲染一次，
++    既不会丢回溯、也不会重复。文件 handler 用的是另一个 _FILE_FORMAT 实例，互不影响。
++    默认 fmt="%(message)s" 使 usesTime() 为假，控制台仍保持原有的无时间戳前缀格式。
++    """
++
++    def formatMessage(self, record: Any) -> str:
+         return _format_console_message(record.levelname, record.getMessage())
+ 
+ 
+diff --git a/tests/test_component_probe.py b/tests/test_component_probe.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..90083bc85b95b8dc2f6c23beb35dcccf6a679092
+--- /dev/null
++++ b/tests/test_component_probe.py
+@@ -0,0 +1,444 @@
++"""组件兼容性预检（版本记录优先 + 全量原生扩展探测 + 改名隔离）测试。
++
++实测/模拟边界：分类器/发现器/记录读写/阻断衔接走真实对象与真 subprocess；
++各组件的致命/超时结局用注入 runner 构造真 CompletedProcess 形状（本机没有会崩的
++.so/.pyd，让真二进制崩需要真坏产物）。POSIX 真 SIGILL 集成用例在 Linux 侧实测。
++"""
++
++from __future__ import annotations
++
++import json
++import subprocess
++import sys
++from pathlib import Path
++from types import SimpleNamespace
++from typing import Any
++
++import pytest
++
++from agent.utils import component_probe as cp
++from agent.utils.component_probe import (
++    RECORDS_VERSION,
++    UNUSABLE_SUFFIX,
++    classify_probe_result,
++    current_m9a_version,
++    discover_native_components,
++    ensure_components_compatibility,
++)
++
++VERSION = "v4.17.0"
++
++
++@pytest.fixture(autouse=True)
++def _no_libs_leak():
++    for key in [k for k in sys.modules if k == "libs" or k.startswith("libs.")]:
++        sys.modules.pop(key, None)
++    yield
++    for key in [k for k in sys.modules if k == "libs" or k.startswith("libs.")]:
++        sys.modules.pop(key, None)
++
++
++def _libs_suffix() -> str:
++    return ".pyd" if sys.platform == "win32" else ".so"
++
++
++def _make_agent_dir(tmp_path: Path, modules: list[str]) -> Path:
++    """在 agent/libs 下造按扩展命名的假原生文件。
++
++    find_spec 只定位不执行；探针被替身接管，解释器不会真加载这些假文件。
++    """
++    agent_dir = tmp_path / "agent"
++    libs = agent_dir / "libs"
++    libs.mkdir(parents=True)
++    for name in modules:
++        (libs / f"{name}{_libs_suffix()}").write_bytes(b"\x7fELF-fake")
++    return agent_dir
++
++
++def _completed(returncode: int, stderr: str = "") -> subprocess.CompletedProcess[str]:
++    return SimpleNamespace(returncode=returncode, stdout="", stderr=stderr)  # type: ignore[return-value]
++
++
++class _Runner:
++    """按模块名路由的探针替身：记录调用次数与被探模块序列。"""
++
++    def __init__(self, by_module: dict[str, Any], default: Any = None) -> None:
++        self.by_module = by_module
++        self.default = default
++        self.calls = 0
++        self.probed: list[str] = []
++
++    def __call__(self, module: str, agent_dir: Path) -> subprocess.CompletedProcess[str]:
++        self.calls += 1
++        self.probed.append(module)
++        outcome = self.by_module.get(module, self.default)
++        if isinstance(outcome, BaseException):
++            raise outcome
++        if outcome is None:
++            return _completed(0)
++        return outcome
++
++
++def _write_records(records: Path, payload: dict[str, Any]) -> None:
++    records.parent.mkdir(parents=True, exist_ok=True)
++    records.write_text(json.dumps(payload), encoding="utf-8")
++
++
++def _ensure(agent_dir: Path, records: Path, runner: _Runner, version: str = VERSION) -> dict[str, str]:
++    return ensure_components_compatibility(agent_dir, records, version=version, runner=runner)
++
++
++# ---------- classify_probe_result（纯函数表单） ----------
++
++
++@pytest.mark.parametrize(
++    ("returncode", "stderr", "expected"),
++    [
++        (0, "", "ok"),
++        (-4, "Fatal Python error: Illegal instruction", "deadly"),  # subprocess 原生形状
++        (132, "Fatal Python error: Illegal instruction", "deadly"),  # shell 惯例形状
++        (-11, "", "deadly"),  # SIGSEGV
++        (-6, "", "deadly"),  # SIGABRT
++        (0xC000001D - 2**32, "", "deadly"),  # Windows STATUS_ILLEGAL_INSTRUCTION（有符号形态）
++        (3221225477, "", "deadly"),  # STATUS_ACCESS_VIOLATION 的 DWORD 原值形态
++        (-9, "", "unknown"),  # SIGKILL：环境性击杀不归因组件
++        (137, "", "unknown"),  # SIGKILL shell 惯例
++        (1, "Traceback (most recent call last):\nModuleNotFoundError: No module named 'x'", "catchable"),
++        (1, "libs\\drop_core.so: boom", "unknown"),  # 无回溯无导入错误字样
++        (2, "", "unknown"),
++    ],
++)
++def test_classify_probe_result(returncode: int, stderr: str, expected: str) -> None:
++    assert classify_probe_result(returncode, stderr) == expected
++
++
++# ---------- 版本号通道 ----------
++# 注意：必须 patch 生产 `from utils import pienv` 解析到的同一模块对象（全量套件里
++# agent.utils.pienv 可能是另一份实例——双模块图，patch 错对象会单文件绿、全量挂）。
++
++
++def _pienv_runtime() -> Any:
++    from utils import pienv
++
++    return pienv
++
++
++def _paths(root: Path) -> Any:
++    from agent.utils.runtime_paths import build_runtime_paths
++
++    return build_runtime_paths(project_root=root, work_root=root)
++
++
++def test_current_m9a_version_prefers_pi_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
++    monkeypatch.setattr(cp, "get_runtime_paths", lambda: _paths(tmp_path))
++    monkeypatch.setattr(_pienv_runtime(), "project_version", lambda: "v4.17.0")
++    assert current_m9a_version() == "v4.17.0"
++
++
++def test_current_m9a_version_falls_back_to_interface_json(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
++    monkeypatch.setattr(_pienv_runtime(), "project_version", lambda: "")
++    (tmp_path / "interface.json").write_text(json.dumps({"version": "v9.9.9"}), encoding="utf-8")
++    monkeypatch.setattr(cp, "get_runtime_paths", lambda: _paths(tmp_path))
++    assert current_m9a_version() == "v9.9.9"
++
++    def _boom() -> str:
++        raise RuntimeError("bad PI env")
++
++    monkeypatch.setattr(_pienv_runtime(), "project_version", _boom)
++    assert current_m9a_version() == "v9.9.9"
++
++
++def test_current_m9a_version_empty_when_both_missing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
++    monkeypatch.setattr(_pienv_runtime(), "project_version", lambda: "")
++    monkeypatch.setattr(cp, "get_runtime_paths", lambda: _paths(tmp_path / "nonexistent"))
++    assert current_m9a_version() == ""
++
++
++# ---------- discover_native_components ----------
++
++
++def test_discover_finds_and_sorts_all_extensions(tmp_path: Path) -> None:
++    agent_dir = _make_agent_dir(tmp_path, ["zeta_core", "drop_core"])
++    targets = discover_native_components(agent_dir)
++    assert [t.module for t in targets] == ["drop_core", "zeta_core"]  # 顺序稳定
++    assert targets[0].path.name.split(".")[0] == "drop_core"
++
++
++def test_discover_skips_unusable_and_non_extensions(tmp_path: Path) -> None:
++    agent_dir = _make_agent_dir(tmp_path, ["drop_core"])
++    libs = agent_dir / "libs"
++    native = next(iter(libs.iterdir()))
++    native.rename(libs / (native.name + UNUSABLE_SUFFIX))  # 已隔离 → 出局
++    (libs / "helper.py").write_text("", encoding="utf-8")  # 非扩展 glob → 出局
++    (libs / "readme.txt").write_text("", encoding="utf-8")
++    assert discover_native_components(agent_dir) == []
++
++
++def test_discover_none_when_no_libs_dir(tmp_path: Path) -> None:
++    assert discover_native_components(tmp_path / "agent") == []
++
++
++def test_discover_leaves_no_sys_modules_side_effect(tmp_path: Path) -> None:
++    agent_dir = _make_agent_dir(tmp_path, ["drop_core"])
++    sys.modules["libs"] = SimpleNamespace(marker="preexisting")  # type: ignore[assignment]
++    discover_native_components(agent_dir)
++    assert getattr(sys.modules.get("libs"), "marker", None) == "preexisting"
++    assert "libs.drop_core" not in sys.modules  # 只定位，不真导入执行
++
++
++# ---------- 顺序核心：版本 → 记录 → 命中零探测 ----------
++
++
++def test_record_hit_means_zero_probes(tmp_path: Path) -> None:
++    """顺序断言（用户定）：当前版本有记录 ⇒ 本次启动一个子进程都不起。"""
++    agent_dir = _make_agent_dir(tmp_path, ["drop_core", "other_ext"])
++    records = tmp_path / "config" / "component_compat.json"
++    ok_entry = {"result": "ok", "detail": "returncode=0", "file": "x"}
++    _write_records(
++        records, {"version": RECORDS_VERSION, "records": {VERSION: {"drop_core": ok_entry, "other_ext": ok_entry}}}
++    )
++    runner = _Runner({})
++
++    assert _ensure(agent_dir, records, runner) == {"drop_core": "ok", "other_ext": "ok"}
++    assert runner.calls == 0  # 记录命中：零探测
++
++
++def test_first_start_probes_all_new_components_once(tmp_path: Path) -> None:
++    """无记录版本：全部组件各探一次并落记录；后续启动命中记录不再探。"""
++    agent_dir = _make_agent_dir(tmp_path, ["drop_core", "other_ext"])
++    records = tmp_path / "config" / "component_compat.json"
++    runner = _Runner({})
++
++    assert _ensure(agent_dir, records, runner) == {"drop_core": "ok", "other_ext": "ok"}
++    assert runner.calls == 2 and sorted(runner.probed) == ["drop_core", "other_ext"]
++
++    data = json.loads(records.read_text(encoding="utf-8"))
++    assert data["version"] == RECORDS_VERSION
++    assert set(data["records"][VERSION]) == {"drop_core", "other_ext"}
++
++    assert _ensure(agent_dir, records, runner) == {"drop_core": "ok", "other_ext": "ok"}
++    assert runner.calls == 2  # 第二次零新探测
++
++
++def test_added_component_only_reprobes_new(tmp_path: Path) -> None:
++    """同版本下热修新增一个组件：只补探没记录的那一个，老结论复用。"""
++    agent_dir = _make_agent_dir(tmp_path, ["drop_core"])
++    records = tmp_path / "config" / "component_compat.json"
++    assert _ensure(agent_dir, records, _Runner({})) == {"drop_core": "ok"}
++
++    (agent_dir / "libs" / f"brand_new{_libs_suffix()}").write_bytes(b"\x7fELF-fake")  # 热修新装
++    runner = _Runner({"brand_new": _completed(-4, "Fatal Python error: Illegal instruction")})
++    results = _ensure(agent_dir, records, runner)
++    assert results == {"drop_core": "ok", "brand_new": "deadly"}
++    assert runner.probed == ["brand_new"]  # 只探新的
++    data = json.loads(records.read_text(encoding="utf-8"))["records"][VERSION]
++    assert data["brand_new"]["result"] == "deadly" and data["drop_core"]["result"] == "ok"
++
++
++def test_new_version_reprobes_all(tmp_path: Path) -> None:
++    """更新 = 版本号前进：旧版本记录不挡新版本首检，两版本记录并存。"""
++    agent_dir = _make_agent_dir(tmp_path, ["drop_core", "other_ext"])
++    records = tmp_path / "config" / "component_compat.json"
++
++    assert _ensure(agent_dir, records, _Runner({}), version="v4.17.0") == {"drop_core": "ok", "other_ext": "ok"}
++    runner_new = _Runner({"other_ext": _completed(-4, "Fatal Python error: Illegal instruction")})
++    results = _ensure(agent_dir, records, runner_new, version="v4.18.0")
++    assert results["other_ext"] == "deadly"
++    assert sorted(runner_new.probed) == ["drop_core", "other_ext"]  # 新版本全量首检
++
++    data = json.loads(records.read_text(encoding="utf-8"))["records"]
++    assert set(data) == {"v4.17.0", "v4.18.0"}
++
++
++# ---------- deadly 处置：隔离 + 阻断 + 记录执行 ----------
++
++
++def test_deadly_quarantines_blocks_and_records(tmp_path: Path) -> None:
++    """致命：改名 .unusable（留证据）+ sys.modules 阻断 + 按版本记录。"""
++    agent_dir = _make_agent_dir(tmp_path, ["drop_core"])
++    native = next(iter((agent_dir / "libs").iterdir()))
++    runner = _Runner({"drop_core": _completed(-4, "Fatal Python error: Illegal instruction")})
++    records = tmp_path / "config" / "component_compat.json"
++
++    assert _ensure(agent_dir, records, runner)["drop_core"] == "deadly"
++    assert not native.exists()
++    assert native.with_name(native.name + UNUSABLE_SUFFIX).exists()
++    assert sys.modules["libs.drop_core"] is None
++    entry = json.loads(records.read_text(encoding="utf-8"))["records"][VERSION]["drop_core"]
++    assert entry["result"] == "deadly" and "returncode=-4" in entry["detail"]
++
++    # 阻断语义实测 + 跨 PR 接缝：halted → 可捕获 ModuleNotFoundError → 分型诊断「本体缺失」
++    from agent.utils.drop_core_diag import describe_drop_core_import_error
++
++    with pytest.raises(ModuleNotFoundError) as excinfo:
++        import libs.drop_core  # noqa: F401
++    assert describe_drop_core_import_error(excinfo.value).startswith("原生模块本体缺失")
++
++
++def test_deadly_record_enforced_without_probe(tmp_path: Path) -> None:
++    """记录命中 deadly：免探针就地再隔离+阻断（执行结论，不是检测）。"""
++    agent_dir = _make_agent_dir(tmp_path, ["drop_core"])
++    native = next(iter((agent_dir / "libs").iterdir()))
++    records = tmp_path / "config" / "component_compat.json"
++    _write_records(
++        records,
++        {
++            "version": RECORDS_VERSION,
++            "records": {VERSION: {"drop_core": {"result": "deadly", "detail": "returncode=-4", "file": "x"}}},
++        },
++    )
++    runner = _Runner({})
++
++    assert _ensure(agent_dir, records, runner)["drop_core"] == "deadly-applied"
++    assert runner.calls == 0  # 零探测
++    assert not native.exists() and native.with_name(native.name + UNUSABLE_SUFFIX).exists()
++    assert sys.modules["libs.drop_core"] is None
++
++
++def test_per_component_independence(tmp_path: Path) -> None:
++    """多组件各自判定互不拖累：一个致命隔离，另一个正常记录可用，第三个体面报可捕获。"""
++    agent_dir = _make_agent_dir(tmp_path, ["bad_ext", "good_ext", "fussy_ext"])
++    runner = _Runner(
++        {
++            "bad_ext": _completed(-4, "Fatal Python error: Illegal instruction"),
++            "fussy_ext": _completed(1, "Traceback (most recent call last):\nImportError: DLL load failed"),
++        }
++    )
++    records = tmp_path / "config" / "component_compat.json"
++
++    results = _ensure(agent_dir, records, runner)
++    assert results == {"bad_ext": "deadly", "fussy_ext": "catchable", "good_ext": "ok"}
++
++    libs = agent_dir / "libs"
++    bad = next(p for p in libs.iterdir() if p.name.startswith("bad_ext"))
++    good = next(p for p in libs.iterdir() if p.name.startswith("good_ext"))
++    assert bad.name.endswith(UNUSABLE_SUFFIX)  # 只有致命的被隔离
++    assert good.exists()
++    assert sys.modules.get("libs.bad_ext") is None and "libs.good_ext" not in sys.modules
++    data = json.loads(records.read_text(encoding="utf-8"))["records"][VERSION]
++    assert set(data) == {"bad_ext", "good_ext"}  # catchable 不记录（环境修复后重判）
++
++
++# ---------- 零处置路径 ----------
++
++
++def test_catchable_and_unknown_touch_nothing(tmp_path: Path) -> None:
++    agent_dir = _make_agent_dir(tmp_path, ["drop_core"])
++    native = next(iter((agent_dir / "libs").iterdir()))
++    records = tmp_path / "config" / "component_compat.json"
++
++    runner = _Runner({"drop_core": _completed(1, "Traceback (most recent call last):\nImportError: DLL load failed")})
++    assert _ensure(agent_dir, records, runner)["drop_core"] == "catchable"
++    assert native.exists() and "libs.drop_core" not in sys.modules and not records.exists()
++
++    for bad in (subprocess.TimeoutExpired(cmd=[sys.executable], timeout=1), OSError("no python")):
++        runner2 = _Runner({"drop_core": bad})
++        assert _ensure(agent_dir, records, runner2)["drop_core"] == "unknown"
++        assert native.exists() and "libs.drop_core" not in sys.modules
++
++    assert not records.exists()  # 全部异常结局都不写记录
++
++
++def test_empty_version_probes_but_records_nothing(tmp_path: Path) -> None:
++    agent_dir = _make_agent_dir(tmp_path, ["drop_core"])
++    records = tmp_path / "config" / "component_compat.json"
++    runner = _Runner({})
++
++    assert _ensure(agent_dir, records, runner, version="") == {"drop_core": "ok"}
++    assert not records.exists()
++    assert _ensure(agent_dir, records, runner, version="")["drop_core"] == "ok"  # 没记住 → 又探
++    assert runner.calls == 2
++
++
++def test_quarantine_failure_still_blocks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
++    """只读包改名失败（macOS .app）：阻断独立生效，文件原位留待下次，记录照写。"""
++    agent_dir = _make_agent_dir(tmp_path, ["drop_core"])
++    native = next(iter((agent_dir / "libs").iterdir()))
++    runner = _Runner({"drop_core": _completed(-4, "Fatal Python error: Illegal instruction")})
++    records = tmp_path / "config" / "component_compat.json"
++    real_replace = cp.os.replace
++
++    def replace_read_only(src, dst):  # 只拦隔离改名
++        if "unusable" in str(dst):
++            raise OSError("read-only file system")
++        return real_replace(src, dst)
++
++    monkeypatch.setattr(cp.os, "replace", replace_read_only)
++
++    assert _ensure(agent_dir, records, runner)["drop_core"] == "deadly"
++    assert native.exists()
++    assert sys.modules["libs.drop_core"] is None
++    assert json.loads(records.read_text(encoding="utf-8"))["records"][VERSION]["drop_core"]["result"] == "deadly"
++
++
++def test_records_corruption_tolerated(tmp_path: Path) -> None:
++    """记录损坏 / schema 版本不符 / 结果字段篡改：视作无记录重探，写回自愈。"""
++    agent_dir = _make_agent_dir(tmp_path, ["drop_core"])
++    records = tmp_path / "config" / "component_compat.json"
++    records.parent.mkdir(parents=True)
++    runner = _Runner({})
++
++    records.write_text("{broken", encoding="utf-8")
++    assert _ensure(agent_dir, records, runner)["drop_core"] == "ok"
++
++    entry = json.loads(records.read_text(encoding="utf-8"))
++    entry["records"][VERSION]["drop_core"]["result"] = "nonsense"
++    records.write_text(json.dumps(entry), encoding="utf-8")
++    assert _ensure(agent_dir, records, runner)["drop_core"] == "ok"  # 坏结果字段 → 重探
++    assert runner.calls == 2
++
++    entry = json.loads(records.read_text(encoding="utf-8"))
++    entry["version"] = RECORDS_VERSION + 1
++    records.write_text(json.dumps(entry), encoding="utf-8")
++    assert _ensure(agent_dir, records, runner)["drop_core"] == "ok"
++    assert runner.calls == 3
++
++
++def test_record_write_failure_keeps_disposal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
++    agent_dir = _make_agent_dir(tmp_path, ["drop_core"])
++    native = next(iter((agent_dir / "libs").iterdir()))
++    runner = _Runner({"drop_core": _completed(-4, "Fatal Python error: Illegal instruction")})
++    records = tmp_path / "config" / "component_compat.json"
++    real_replace = cp.os.replace
++
++    def replace_except_records(src, dst):
++        if str(dst) == str(records):
++            raise OSError("disk full")
++        return real_replace(src, dst)
++
++    monkeypatch.setattr(cp.os, "replace", replace_except_records)
++
++    assert _ensure(agent_dir, records, runner)["drop_core"] == "deadly"
++    assert native.with_name(native.name + UNUSABLE_SUFFIX).exists()
++    assert sys.modules["libs.drop_core"] is None
++    assert not records.exists()
++
++
++# ---------- POSIX 真信号集成 ----------
++
++
++@pytest.mark.skipif(sys.platform == "win32", reason="POSIX 信号退出码形状；Windows 由表单用例覆盖")
++def test_real_sigill_subprocess_classifies_deadly() -> None:
++    code = "import signal, os; os.kill(os.getpid(), signal.SIGILL)"
++    completed = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
++    assert classify_probe_result(completed.returncode, completed.stderr) == "deadly"
++
++
++# ---------- run_probe 命令形状 ----------
++
++
++def test_run_probe_uses_own_interpreter_and_module(monkeypatch: pytest.MonkeyPatch) -> None:
++    captured: dict = {}
++
++    def fake_run(cmd, **kwargs):  # pyright: ignore[reportUnusedParameter]
++        captured["cmd"] = cmd
++        return _completed(0)
++
++    monkeypatch.setattr(cp.subprocess, "run", fake_run)
++    cp.run_probe("drop_core", Path("C:/fake/agent"))
++    assert captured["cmd"][0] == sys.executable
++    assert captured["cmd"][1] == "-c"
++    statement = captured["cmd"][2]
++    assert "sys.path.insert(0, " in statement
++    assert "importlib.import_module('libs.drop_core')" in statement
++    assert repr(str(Path("C:/fake/agent"))) in statement
+diff --git a/tests/test_drop_core_diag.py b/tests/test_drop_core_diag.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2fdfcfe030b1a79315645da3c7174f6bede76f4c
+--- /dev/null
++++ b/tests/test_drop_core_diag.py
+@@ -0,0 +1,458 @@
++"""drop_core 可选原生组件的导入异常诊断测试。
++
++分两类标注：
++- **实测**：走真实导入机制（importlib + sys.modules 注入），异常由解释器抛出，
++  不是手工构造的异常对象；
++- **模拟**：真实二进制加载失败依赖不可控的本地扩展，这里用纯 Python stub 复现解释器
++  在扩展加载失败时抛出的同型异常（ImportError("DLL load failed ...")）。
++"""
++
++import importlib
++import io
++import sys
++import textwrap
++import time
++import types
++from pathlib import Path
++
++import pytest
++
++from agent.custom.action import combat, depot_maintain
++from agent.utils import pienv
++from agent.utils.drop_core_diag import describe_drop_core_import_error
++
++COMBAT_IMPORT_SNIPPET = textwrap.dedent(
++    """
++    from libs.drop_core import (
++        DropRecognitionState,
++        run_drop_recognition,
++    )
++    """
++)
++
++
++@pytest.fixture(autouse=True)
++def _isolate_libs_modules():
++    """每个用例前后清空 libs 相关 sys.modules，防注入的替身泄漏到其他测试文件。"""
++    _cleanup_modules("libs")
++    yield
++    _cleanup_modules("libs")
++
++
++# ---------- 分类器（纯函数） ----------
++
++
++def test_classify_own_module_missing() -> None:
++    exc = ModuleNotFoundError("No module named 'libs.drop_core'", name="libs.drop_core")
++    assert describe_drop_core_import_error(exc) == (
++        "原生模块本体缺失（ModuleNotFoundError: No module named 'libs.drop_core'）"
++    )
++
++
++def test_classify_host_package_missing() -> None:
++    """连宿主目录 libs/ 都没有（cwd/sys.path 异常）也算本体缺失。"""
++    exc = ModuleNotFoundError("No module named 'libs'", name="libs")
++    assert describe_drop_core_import_error(exc) == "原生模块本体缺失（ModuleNotFoundError: No module named 'libs'）"
++
++
++def test_classify_internal_dependency_missing() -> None:
++    """drop_core 在但它的 Python 依赖缺失：name 指向别的模块，必须与本体缺失区分。"""
++    exc = ModuleNotFoundError("No module named 'numpy'", name="numpy")
++    described = describe_drop_core_import_error(exc)
++    assert described.startswith("内部依赖缺失（缺少 'numpy'")
++    assert "本体缺失" not in described
++
++
++def test_classify_symbol_missing() -> None:
++    """模块加载成功但版本对不上（cannot import name）：既不是文件缺失也不是二进制加载失败。"""
++    exc = ImportError("cannot import name 'run_drop_recognition' from 'libs.drop_core' (unknown location)")
++    assert describe_drop_core_import_error(exc) == (
++        "模块已加载但缺少符号 'run_drop_recognition'（版本不匹配，ImportError: "
++        "cannot import name 'run_drop_recognition' from 'libs.drop_core' (unknown location)）"
++    )
++
++
++def test_classify_binary_load_failure() -> None:
++    """Windows/Linux 的动态加载失败形状：非 ModuleNotFoundError 的 ImportError。
++
++    守点：不能仅凭 ImportError 就假设 .so 文件不存在——这里分类必须是「加载失败」而非「本体缺失」。
++    """
++    win = ImportError("DLL load failed while importing drop_core: 找不到指定的模块。")
++    assert describe_drop_core_import_error(win).startswith("原生二进制加载失败（ImportError: DLL load failed")
++    assert "本体缺失" not in describe_drop_core_import_error(win)
++
++    linux = ImportError("dlopen(): load of '.../drop_core.so' failed: libstdc++.so.6: cannot open shared object file")
++    assert describe_drop_core_import_error(linux).startswith("原生二进制加载失败（ImportError:")
++
++
++def test_classification_is_single_line() -> None:
++    """导入发生在模块加载期，诊断必须单行，不能淹没同一次运行的其余日志。"""
++    exc = ModuleNotFoundError("No module named 'libs.drop_core'\n\n堆栈噪声", name="libs.drop_core")
++    assert "\n" not in describe_drop_core_import_error(exc)
++
++
++# ---------- 真实导入机制（实测） ----------
++
++
++def _try_combat_import_shape() -> Exception | None:
++    """执行与 combat.py 逐字相同的 import 语句，返回解释器实际抛出的异常。"""
++    try:
++        exec(compile(COMBAT_IMPORT_SNIPPET, "<combat-import>", "exec"), {"__name__": "shape_probe"})
++    except ImportError as exc:
++        return exc
++    return None
++
++
++def _cleanup_modules(prefix: str) -> None:
++    for name in [key for key in sys.modules if key == prefix or key.startswith(prefix + ".")]:
++        del sys.modules[name]
++
++
++def test_real_import_failure_missing_own_module(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
++    """实测：父包 libs 整体不在 sys.path 上时，解释器抛 ModuleNotFoundError(name='libs')，归本体缺失。
++
++    sys.path 收窄到空临时目录，形状不依赖本机是否存在名为 libs 的目录（Windows 官方安装器
++    恰好会在 Python313/libs 留一个同名 namespace 目录，find_spec 探测不可移植）。
++    与下一条的区分：这里父包就找不到（name='libs'），下一条是父包在、子模块文件缺失
++    （name='libs.drop_core'）。两种都属「本体缺失」，且都不应被说成「二进制加载失败」。
++    """
++    monkeypatch.setattr(sys, "path", [str(tmp_path)])
++    importlib.invalidate_caches()
++
++    exc = _try_combat_import_shape()
++    assert isinstance(exc, ModuleNotFoundError)
++    assert exc.name == "libs"
++    described = describe_drop_core_import_error(exc)
++    assert described.startswith("原生模块本体缺失")
++    assert "加载失败" not in described
++
++
++def test_real_import_failure_submodule_missing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
++    """实测：libs 包在、drop_core 文件不在 → ModuleNotFoundError(name='libs.drop_core')。"""
++    module = types.ModuleType("libs")
++    module.__path__ = [str(tmp_path / "libs_empty")]  # 空目录：父包可解析、子模块找不到
++    (tmp_path / "libs_empty").mkdir()
++    monkeypatch.setitem(sys.modules, "libs", module)
++    importlib.invalidate_caches()
++
++    exc = _try_combat_import_shape()
++    assert isinstance(exc, ModuleNotFoundError)
++    assert exc.name == "libs.drop_core"
++    described = describe_drop_core_import_error(exc)
++    assert described.startswith("原生模块本体缺失")
++    assert "内部依赖缺失" not in described
++
++
++def test_real_import_failure_dependent_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
++    """实测抛型 + 模拟载荷：drop_core.py 在导入时抛 DLL 加载失败（真实扩展加载失败的同型异常）。
++
++    真机 .pyd 的加载失败依赖具体二进制，无法在本环境复现；这里复现的是异常的形状与传播路径，
++    验证分类不会把它误判成「本体缺失」。
++    """
++    pkg = tmp_path / "libs"
++    pkg.mkdir()
++    (pkg / "drop_core.py").write_text('raise ImportError("DLL load failed while importing drop_core: 0x7e")\n', "utf-8")
++    module = types.ModuleType("libs")
++    module.__path__ = [str(pkg)]
++    monkeypatch.setitem(sys.modules, "libs", module)
++    importlib.invalidate_caches()
++
++    exc = _try_combat_import_shape()
++    assert isinstance(exc, ImportError)
++    assert not isinstance(exc, ModuleNotFoundError)
++    described = describe_drop_core_import_error(exc)
++    assert described.startswith("原生二进制加载失败")
++    assert "本体缺失" not in described
++
++
++def test_real_import_success_with_fake_extension(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
++    """实测：libs.drop_core 可导入时 import 语句成功，异常路径不触发（对应 _available=True）。"""
++    pkg = tmp_path / "libs"
++    pkg.mkdir()
++    (pkg / "drop_core.py").write_text(
++        "DropRecognitionState = object()\nrun_drop_recognition = lambda *a, **k: None\n", "utf-8"
++    )
++    module = types.ModuleType("libs")
++    module.__path__ = [str(pkg)]
++    monkeypatch.setitem(sys.modules, "libs", module)
++    importlib.invalidate_caches()
++
++    assert _try_combat_import_shape() is None
++    assert "libs.drop_core" in sys.modules
++
++
++# ---------- 生产调用点（模块级 try/except） ----------
++
++
++def test_combat_module_falls_back_after_failed_import() -> None:
++    """当前环境（dev，无 libs/drop_core 扩展）：模块导入期异常被捕获，降级标志与空引用一致。"""
++    if combat._drop_recognition_available:
++        pytest.skip("本机装有 drop_core 扩展，走下一条可用态断言")
++    assert combat.run_drop_recognition is None
++    assert combat.DropRecognitionState is None
++
++
++def test_combat_module_state_when_available() -> None:
++    """可用态：标志为 True 时调用引用必须就位（与降级态互斥，两态合计覆盖分支两侧）。"""
++    if not combat._drop_recognition_available:
++        pytest.skip("本机无 drop_core 扩展，走上一条降级态断言")
++    assert callable(combat.run_drop_recognition)
++
++
++def test_depot_mode_selection_with_drop_core_unavailable(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
++    """诊断改动后的源分支验证：模块本体缺失（实测抛型）→ _available=False → 选模式仍走结算/估算。
++
++    与 harness 用例（install_drop_core / 默认不可用）呼应：这里额外坐实「分类逻辑不参与判定，
++    降级行为只由成功/失败决定」。
++    """
++    _cleanup_modules("libs")
++    monkeypatch.setitem(sys.modules, "libs", None)
++    assert _try_combat_import_shape() is not None  # 该环境下 import 确实失败
++
++    monkeypatch.setattr(depot_maintain, "_drop_core_available", False)
++    template_dir = tmp_path / "Items_processed"
++    template_dir.mkdir()
++    (template_dir / "Item-110203.png").write_bytes(b"")
++    monkeypatch.setattr(depot_maintain, "DROP_TEMPLATE_DIR", template_dir)
++
++    assert depot_maintain._pick_read_mode("110203", "盐封曼德拉", reportable=True) == depot_maintain.READ_SETTLEMENT
++    assert depot_maintain._pick_read_mode("999999", "无模板材料", reportable=True) == depot_maintain.READ_ESTIMATE
++    # 关卡上报判定同样短路为 False（不触碰 drop_core）
++    assert depot_maintain._stage_reportable("3-13", "Hard") is False
++
++
++# ---------- loguru 主路径与文件路径不回归（实测，环境装有 loguru） ----------
++
++
++class _RecordingLogger:
++    """记录 (级别, 消息) 的 logger 替身，替换 sys.modules['utils.logger'] 后供顶部代码使用。"""
++
++    def __init__(self) -> None:
++        self.entries: list[tuple[str, str]] = []
++
++    def warning(self, msg: object, *args: object) -> None:
++        self.entries.append(("warning", str(msg)))
++
++    def debug(self, msg: object, *args: object) -> None:
++        self.entries.append(("debug", str(msg)))
++
++    def info(self, msg: object, *args: object) -> None:
++        self.entries.append(("info", str(msg)))
++
++    def error(self, msg: object, *args: object) -> None:
++        self.entries.append(("error", str(msg)))
++
++
++def _exec_module_top(
++    module_file: Path, libs_module: types.ModuleType | None, split_marker: str
++) -> tuple[dict[str, object], _RecordingLogger]:
++    """执行生产源文件顶部到 split_marker 之前的真实代码（含 drop_core 的 try/except）。
++
++    不整模块 reload：装饰器会向 AgentServer 重复注册动作，且模块级 class/function 定义
++    与本次无关。截到调用点之前保证被测代码就是 combat.py / depot_maintain.py 当前的真实语句。
++    """
++    source = module_file.read_text(encoding="utf-8")
++    top = source.split(split_marker, 1)[0]
++    recorder = _RecordingLogger()
++    fake_logger_module = types.ModuleType("utils.logger")
++    fake_logger_module.logger = recorder  # pyright: ignore[reportAttributeAccessIssue]
++
++    saved_libs = sys.modules.get("libs")
++    saved_libs_drop_core = sys.modules.get("libs.drop_core")
++    saved_logger = sys.modules.get("utils.logger")
++    sys.modules["utils.logger"] = fake_logger_module
++    if libs_module is None:
++        sys.modules["libs"] = None  # type: ignore[assignment]
++    else:
++        sys.modules["libs"] = libs_module
++    namespace: dict[str, object] = {"__name__": module_file.stem, "__package__": "agent.custom.action"}
++    try:
++        exec(compile(top, str(module_file), "exec"), namespace)
++    finally:
++        sys.modules.pop("utils.logger", None)
++        if saved_logger is not None:
++            sys.modules["utils.logger"] = saved_logger
++        if saved_libs is not None:
++            sys.modules["libs"] = saved_libs
++        else:
++            sys.modules.pop("libs", None)
++        if saved_libs_drop_core is not None:
++            sys.modules["libs.drop_core"] = saved_libs_drop_core
++        else:
++            sys.modules.pop("libs.drop_core", None)
++    return namespace, recorder
++
++
++def _make_libs_package(tmp_path: Path, drop_core_body: str | None) -> types.ModuleType:
++    """造一个真实可导入的 libs 包；drop_core_body=None 表示目录里根本没有 drop_core.py。"""
++    pkg_dir = tmp_path / "libs"
++    pkg_dir.mkdir(exist_ok=True)
++    if drop_core_body is not None:
++        (pkg_dir / "drop_core.py").write_text(drop_core_body, encoding="utf-8")
++    module = types.ModuleType("libs")
++    module.__path__ = [str(pkg_dir)]
++    return module
++
++
++def _clear_drop_core_module() -> None:
++    sys.modules.pop("libs.drop_core", None)
++    importlib.invalidate_caches()
++
++
++COMBAT_FILE = Path(__file__).resolve().parents[1] / "agent" / "custom" / "action" / "combat.py"
++DEPOT_FILE = Path(__file__).resolve().parents[1] / "agent" / "custom" / "action" / "depot_maintain.py"
++# 截断点：combat 的 try/except 之后紧邻第一个装饰器；depot 的 try/except 之后紧邻 SNAPSHOT_TS_FORMAT，
++# 两者都能只取到 drop_core 的 try/except、不带入后续模块级定义。
++COMBAT_MARKER = "@AgentServer.custom_action"
++DEPOT_MARKER = "SNAPSHOT_TS_FORMAT = "
++
++
++def test_combat_top_logs_missing_diagnostic(tmp_path: Path) -> None:
++    """生产源分支实测（combat.py 顶部真实代码）：drop_core 文件缺失 → warning + 「原生模块本体缺失」。"""
++    _clear_drop_core_module()
++    namespace, recorder = _exec_module_top(COMBAT_FILE, _make_libs_package(tmp_path, None), COMBAT_MARKER)
++
++    assert namespace["_drop_recognition_available"] is False
++    assert namespace["run_drop_recognition"] is None
++    assert namespace["DropRecognitionState"] is None
++    level, message = recorder.entries[0]
++    assert level == "warning"
++    assert "掉落识别模块不可用" in message
++    assert "原生模块本体缺失" in message
++    assert "\n" not in message
++
++
++def test_combat_top_logs_binary_failure_diagnostic(tmp_path: Path) -> None:
++    """生产源分支实测（模拟载荷同型异常）：二进制加载失败 → 分类为加载失败，不是本体缺失。"""
++    _clear_drop_core_module()
++    libs = _make_libs_package(tmp_path, 'raise ImportError("DLL load failed while importing drop_core: 0x7e")\n')
++    namespace, recorder = _exec_module_top(COMBAT_FILE, libs, COMBAT_MARKER)
++
++    assert namespace["_drop_recognition_available"] is False
++    message = recorder.entries[0][1]
++    assert "原生二进制加载失败" in message
++    assert "本体缺失" not in message
++
++
++def test_combat_top_success_path_silent(tmp_path: Path) -> None:
++    """生产源分支实测：drop_core 可导入时不走诊断分支，标志与引用就位。"""
++    _clear_drop_core_module()
++    libs = _make_libs_package(
++        tmp_path, "DropRecognitionState = object()\nrun_drop_recognition = lambda *a, **k: None\n"
++    )
++    namespace, recorder = _exec_module_top(COMBAT_FILE, libs, COMBAT_MARKER)
++
++    assert namespace["_drop_recognition_available"] is True
++    assert namespace["run_drop_recognition"] is not None
++    assert recorder.entries == []
++
++
++def test_depot_maintain_top_logs_dependency_diagnostic(tmp_path: Path) -> None:
++    """生产源分支实测（depot_maintain.py 顶部真实代码）：内部依赖缺失 → debug + 「内部依赖缺失」。
++
++    这条同时守住两个级别约定：depot 侧降级是设计行为（走 debug），combat 侧用户可见（warning）。
++    """
++    _clear_drop_core_module()
++    libs = _make_libs_package(
++        tmp_path,
++        "raise ModuleNotFoundError(\"No module named 'secret_dependency'\", name='secret_dependency')\n",
++    )
++    namespace, recorder = _exec_module_top(DEPOT_FILE, libs, DEPOT_MARKER)
++
++    assert namespace["_drop_core_available"] is False
++    level, message = recorder.entries[0]
++    assert level == "debug"
++    assert "库存保持将自读结算页掉落行" in message
++    assert "内部依赖缺失" in message
++    assert "本体缺失" not in message
++
++
++def test_loguru_exception_console_single_traceback() -> None:
++    """loguru 正常运行路径：exception() 的控制台输出含且仅含一份 traceback。
++
++    回退修复不得让「文件重复堆栈」的教训在 loguru 侧出现镜像问题。
++    """
++    loguru = pytest.importorskip("loguru")
++    from agent.utils.logger import _CONSOLE_FORMAT, _enrich_console_message
++
++    buf = io.StringIO()
++    sink_id = loguru.logger.add(
++        buf, format=_CONSOLE_FORMAT, colorize=False, level="TRACE", filter=_enrich_console_message
++    )
++    try:
++        try:
++            raise ValueError("boom")
++        except ValueError:
++            loguru.logger.exception("异常消息")
++    finally:
++        loguru.logger.remove(sink_id)
++    out = buf.getvalue()
++    assert out.count("Traceback (most recent call last):") == 1
++    assert "ValueError: boom" in out
++
++
++def test_loguru_exception_file_sink_has_traceback_once(tmp_path: Path) -> None:
++    """loguru 文件 sink 实测：回溯恰一份，且不受控制台 formatter 改动影响。"""
++    loguru = pytest.importorskip("loguru")
++
++    log_path = tmp_path / "runtime.log"
++    sink_id = loguru.logger.add(log_path, level="DEBUG", enqueue=False, backtrace=True)
++    try:
++        try:
++            raise ValueError("文件堆栈")
++        except ValueError:
++            loguru.logger.exception("异常消息")
++    finally:
++        loguru.logger.remove(sink_id)
++        for _ in range(200):
++            if "文件堆栈" in log_path.read_text(encoding="utf-8", errors="ignore"):
++                break
++            time.sleep(0.05)
++    text = log_path.read_text(encoding="utf-8", errors="ignore")
++    assert text.count("Traceback (most recent call last):") == 1
++
++
++# ---------- 标准 logging 回退端到端（setup_logger 无 loguru 分支） ----------
++
++
++def test_setup_logger_fallback_console_and_file_each_one_traceback(
++    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
++) -> None:
++    """真实装配的回退路径：exception() 后控制台与文件各出现恰好一份 traceback。
++
++    守点：修复控制台不能把文件日志变成双份堆栈（_FILE_FORMAT 与 _ConsoleFormatter 是两个实例、
++    各自走基类缓存，互不污染）。
++
++    真模块对象必须经 importlib 获取：agent/utils/__init__.py 的 `from .logger import *`
++    把 agent.utils.logger 属性遮蔽成了 logger.py 里导出的 loguru 实例，
++    `import agent.utils.logger as m` 按属性取会拿错对象。
++    """
++    logger_module = importlib.import_module("agent.utils.logger")
++
++    monkeypatch.setattr(pienv, "client_name", lambda: "")
++    monkeypatch.setattr(logger_module, "_has_loguru", False)
++    stream = io.StringIO()
++    monkeypatch.setattr(logger_module, "_resolve_console_stream", lambda: stream)
++
++    active = logger_module.setup_logger(log_dir=str(tmp_path), console_level="INFO")
++    try:
++        try:
++            raise RuntimeError("回退端到端")
++        except RuntimeError:
++            active.exception("异常消息")
++    finally:
++        # setup_logger 会重新启用 propagate；不清理会把这条日志漏进 root handler
++        # （pytest 的 catching logging 插件会把 root 的 traceback 混进控制台采集流）。
++        # 文件 handler 必须 close——Windows 上不关句柄会锁住 tmp_path 下的 runtime.log。
++        for handler in logger_module._std_logger.handlers:
++            handler.close()
++        logger_module._std_logger.handlers.clear()
++        logger_module._std_logger.propagate = False
++
++    console_out = stream.getvalue()
++    assert console_out.count("Traceback (most recent call last):") == 1
++    assert "RuntimeError: 回退端到端" in console_out
++
++    file_out = (tmp_path / "runtime.log").read_text(encoding="utf-8")
++    assert file_out.count("Traceback (most recent call last):") == 1
++    assert "异常消息" in file_out
+diff --git a/tests/test_logger_markup.py b/tests/test_logger_markup.py
+index 51bfbdbda87f4262b79d9f85a3b3891f8feb3820..624188db86fa36b2e31f28bd6ec73d58b96f0463 100644
+--- a/tests/test_logger_markup.py
++++ b/tests/test_logger_markup.py
+@@ -8,9 +8,11 @@ from loguru import logger as loguru_logger
+ from agent.utils import pienv
+ from agent.utils.logger import (
+     _CONSOLE_FORMAT,
++    _FILE_FORMAT,
+     _ConsoleFormatter,
+     _enrich_console_message,
+     _enrich_file_template,
++    _format_console_message,
+     _format_mfaa_message,
+     _format_mxu_html_message,
+ )
+@@ -39,8 +41,99 @@ def _render_via_loguru(monkeypatch, client_name: str, message: str) -> str:
+     return buf.getvalue()
+ 
+ 
+-def _std_record(message: str) -> logging.LogRecord:
+-    return logging.LogRecord("m9a", logging.WARNING, __file__, 1, message, None, None)
++def _std_record(message: str, *args: object, exc_info: tuple[object, ...] | None = None) -> logging.LogRecord:
++    record = logging.LogRecord("m9a", logging.WARNING, __file__, 1, message, args, None)
++    if exc_info is not None:
++        record.exc_info = exc_info
++    return record
++
++
++def _exc_info_of(kind: type[Exception] = ValueError) -> tuple[object, ...]:
++    try:
++        raise kind("boom-诊断")
++    except kind:
++        return sys.exc_info()
++
++
++def test_console_formatter_appends_traceback_once(monkeypatch) -> None:
++    """回退路径控制台必须输出 record.exc_info 的 traceback，且同一条 record 只出现一次。
++
++    基类 format() 会把 formatException 结果缓存进 record.exc_text，重复 format 不重复渲染。
++    """
++    monkeypatch.setattr(pienv, "client_name", lambda: "")
++    fmt = _ConsoleFormatter()
++    record = _std_record("异常消息", exc_info=_exc_info_of())
++
++    out = fmt.format(record)
++    assert out.startswith("\033[33m异常消息\033[0m\n")  # WARNING → yellow
++    assert "Traceback (most recent call last):" in out
++    assert "ValueError: boom-诊断" in out
++    assert out.count("Traceback (most recent call last):") == 1
++
++    # 同一条 record 再 format 一次（多 handler 或重试场景）不得翻倍
++    out2 = fmt.format(record)
++    assert out2.count("Traceback (most recent call last):") == 1
++
++
++def test_console_formatter_plain_message_unchanged(monkeypatch) -> None:
++    """无异常时回退控制台输出与逐客户端渲染函数逐字一致（原格式零回归）。"""
++    for client in ("MFAAvalonia", "MXU", ""):
++        _use_client(monkeypatch, client)
++        message = "第一行\n第二行"
++        assert _ConsoleFormatter().format(_std_record(message)) == _format_console_message("WARNING", message)
++
++
++def test_console_formatter_mfaa_prefixes_message_lines_only(monkeypatch) -> None:
++    """MFAAvalonia 分支：消息逐行带 err: 前缀，traceback 原样附后（与 loguru 主路径同形）。"""
++    _use_client(monkeypatch, "MFAAvalonia")
++    record = _std_record("异常消息\n第二行", exc_info=_exc_info_of())
++    out = _ConsoleFormatter().format(record)
++    head = out.split("Traceback (most recent call last):")[0]
++    assert head == "warn:异常消息\nwarn:第二行\n"
++    assert "warn:  File" not in out and "warn:Traceback" not in out
++
++
++def test_console_formatter_renders_through_stream_handler(monkeypatch) -> None:
++    """端到端：logger.exception → record.exc_info → StreamHandler+回退 formatter → 控制台有回溯。
++
++    覆盖 _BraceFormatLogger.exception() 传 exc_info=True 的整条链路，而不只是 formatter 单点。
++    """
++    from agent.utils.logger import _BraceFormatLogger
++
++    _use_client(monkeypatch, "")
++    buf = io.StringIO()
++    handler = logging.StreamHandler(buf)
++    handler.setFormatter(_ConsoleFormatter())
++    wrapped = logging.getLogger("m9a-exc-e2e")
++    wrapped.handlers.clear()
++    wrapped.propagate = False
++    wrapped.setLevel(logging.DEBUG)
++    wrapped.addHandler(handler)
++
++    logger = _BraceFormatLogger(wrapped)
++    try:
++        raise RuntimeError("链路断点")
++    except RuntimeError:
++        logger.exception("异常消息 {}", "带占位符")
++
++    out = buf.getvalue()
++    assert "异常消息 带占位符" in out
++    assert "Traceback (most recent call last):" in out
++    assert "RuntimeError: 链路断点" in out
++
++
++def test_file_formatter_keeps_traceback_single_render(monkeypatch) -> None:
++    """文件 handler 行为不变：基类 formatter 本来就带 exc_text；修复没有让它变成两份。"""
++    record = _std_record("异常消息", exc_info=_exc_info_of())
++    out = _FILE_FORMAT.format(record)
++    assert "异常消息" in out
++    assert out.count("Traceback (most recent call last):") == 1
++
++    # 同一条 record 先走控制台再走文件（真实 emit 顺序），两边各一份、互不污染缓存
++    console_out = _ConsoleFormatter().format(record)
++    file_out2 = _FILE_FORMAT.format(record)
++    assert console_out.count("Traceback (most recent call last):") == 1
++    assert file_out2.count("Traceback (most recent call last):") == 1
+ 
+ 
+ def test_mxu_restores_font_markup() -> None:
